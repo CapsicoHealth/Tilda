@@ -1,6 +1,6 @@
 # Tilda v2.7
 
-Tilda v2.7 is amajor release that extends schema management across database backends, updates index
+Tilda v2.7 is a major release that extends schema management across database backends, updates index
 definitions, and adds new migration and JSON capabilities. This release also includes tooling, utility, and 
 reliability improvements.
 
@@ -197,13 +197,9 @@ development. In this release, we now have a full JSON DSL definition, and starti
 - [Agent guidance #912](https://github.com/CapsicoHealth/Tilda/issues/912)
 
 #### JSON DSL
-Tilda provides a JSON Schema for its own schema-definition language, making the structure available to JSON-aware editors and tools. The generator can produce a schema file from the current Tilda model:
+Tilda provides a JSON Schema for its own schema-definition language, making the structure available to JSON-aware editors and tools. The generator can produce a schema file from the current Tilda model. JSON Schema validation complements Tilda's parser; cross-references and other semantic rules still require Tilda validation.
 
-```text
-java -cp "<Tilda and dependency classpath>" tilda.GenTildaJsonSchema tilda.schema.json
-```
-
-JSON Schema validation complements Tilda's parser; cross-references and other semantic rules still require Tilda validation.
+The file is `/Tilda/TildaJsonSchema.json`
 
 #### Tilda agentic best practices
 
