@@ -723,25 +723,15 @@ public class FileUtil
     
    public static boolean fileCopyNIO(File Src, File Dest)
     {
-      FileChannel srcChannel = null;
-      FileChannel dstChannel = null;
-      try 
+      try (FileChannel srcChannel = new FileInputStream(Src).getChannel();
+           FileChannel dstChannel = new FileOutputStream(Dest).getChannel())
        {
-         srcChannel = new FileInputStream(Src).getChannel();
-         dstChannel = new FileOutputStream(Dest).getChannel();
          dstChannel.transferFrom(srcChannel, 0, srcChannel.size());
        }
       catch (IOException E)
        {
          LOG.error("Cannot copy file '"+Src.getAbsolutePath()+"' to file '"+Dest.getAbsolutePath()+"'.\n", E);
          return false;
-       }
-      finally
-       {
-         if (srcChannel != null)
-          try { srcChannel.close(); } catch (IOException e1) { }
-         if (dstChannel != null)
-          try { dstChannel.close(); } catch (IOException e1) { }
        }
       return true;
     }
