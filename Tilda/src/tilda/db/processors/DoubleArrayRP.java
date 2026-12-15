@@ -18,25 +18,28 @@ package tilda.db.processors;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 
 
 public class DoubleArrayRP implements RecordProcessor
   {
-    protected double[] _Res;
+    protected List<double[]> _Res;
 
     @Override
     public void start()
       {
-        _Res = new double[] { };
+        _Res = new ArrayList<double[]>();
       }
 
     @Override
     public boolean process(int Index, ResultSet RS)
       throws SQLException
       {
-        _Res = new double[RS.getMetaData().getColumnCount()];
-        for (int i = 0; i < _Res.length; ++i)
-         _Res[i] = RS.getDouble(i+1);
+        double[] Row = new double[RS.getMetaData().getColumnCount()];
+        for (int i = 0; i < Row.length; ++i)
+         Row[i] = RS.getDouble(i+1);
+        _Res.add(Row);
         return true;
       }
 
@@ -45,7 +48,7 @@ public class DoubleArrayRP implements RecordProcessor
       {
       }
 
-    public double[] getResult()
+    public List<double[]> getResult()
       {
         return _Res;
       }

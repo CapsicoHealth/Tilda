@@ -28,6 +28,7 @@ import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.List;
+import java.util.UUID;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -49,6 +50,7 @@ import tilda.enums.AggregateType;
 import tilda.enums.ColumnMode;
 import tilda.enums.ColumnType;
 import tilda.enums.DBStringType;
+import tilda.enums.TildaType;
 import tilda.enums.TransactionType;
 import tilda.generation.interfaces.CodeGenSql;
 import tilda.parsing.parts.Base;
@@ -88,13 +90,7 @@ public final class Connection
       {
         _C = C;
         _Url = _C.getMetaData().getURL();
-        // LDH-NOTE: YEAH YEAH.... This is ugly!!! Need a virtual constructor pattern here.
-        _DB = _Url.startsWith("jdbc:postgresql:") ? DBType.Postgres
-        : _Url.startsWith("jdbc:datadirect:googlebigquery:") ? DBType.BigQuery
-        : _Url.startsWith("jdbc:bigquery:") ? DBType.BigQuery
-        : _Url.startsWith("jdbc:sqlserver:") ? DBType.SQLServer
-        // : _Url.startsWith("jdbc:db2:") ? DBType.DB2
-        : null;
+        _DB = DBType.fromURL(_Url);
         if (_DB == null)
           throw new Exception("Can't find the DBType based on URL " + _Url);
         _PoolId = PoolId;
@@ -129,6 +125,12 @@ public final class Connection
         return _Url;
       }
 
+    public final String getCatalog()
+    throws SQLException
+      {
+        return _C.getCatalog();
+      }
+
     public final String getDatabaseProductName()
     throws SQLException
       {
@@ -144,6 +146,30 @@ public final class Connection
     public final String getDBTypeName()
       {
         return _DB.getName();
+      }
+
+    public final DBType getDBType()
+      {
+        return _DB;
+      }
+
+    /**
+     * Attempts to acquire a nonblocking, exclusive transaction-scoped advisory lock for a logical
+     * ID of 1 to 255 UTF-16 code units. Returns true if acquired, false if another transaction
+     * holds the lock; errors are thrown. Cooperating callers must use the same case-sensitive ID,
+     * database, and backend lock convention. Use a feature-specific namespace in the ID.
+     * <p>
+     * This is not a table lock and does not prevent ordinary SQL reads or writes. PostgreSQL hashes
+     * the ID to 64 bits, so collisions can cause unrelated callers to contend. SQL Server uses a
+     * transaction-owned application lock under the public database principal. A successful lock is
+     * normally held until commit or rollback; rollback to an earlier savepoint or connection loss
+     * can release it sooner. Repeated calls in the same transaction succeed. Auto-commit must be
+     * disabled. Unsupported database implementations throw UnsupportedOperationException.
+     */
+    public boolean tryAcquireAdvisoryLock(String lockId)
+    throws Exception
+      {
+        return _DB.tryAcquireAdvisoryLock(this, lockId);
       }
 
     /**
@@ -543,7 +569,21 @@ public final class Connection
     public boolean executeDDL(String SchemaName, String TableName, String Query)
     throws Exception
       {
-        return JDBCHelper.executeDDL(_C, SchemaName, TableName, Query);
+        boolean restoreAutoCommit = _DB == DBType.BigQuery && JDBCHelper.isRehearsal() == false && getAutoCommit() == false;
+        if (restoreAutoCommit == true)
+          {
+            commit();
+            setAutoCommit(true);
+          }
+        try
+          {
+            return JDBCHelper.executeDDL(_C, SchemaName, TableName, Query);
+          }
+        finally
+          {
+            if (restoreAutoCommit == true)
+              setAutoCommit(false);
+          }
       }
 
     public Array createArrayOf(String TypeName, java.lang.Object[] A)
@@ -804,6 +844,12 @@ public final class Connection
         _DB.setArray(this, PS, i, Type, allocatedArrays, CollectionUtil.toList(val));
       }
 
+    public void setArray(PreparedStatement PS, int i, ColumnType Type, List<java.sql.Array> allocatedArrays, UUID[] val)
+    throws Exception
+      {
+        _DB.setArray(this, PS, i, Type, allocatedArrays, CollectionUtil.toList(val));
+      }
+    
     public void setArray(PreparedStatement PS, int i, ColumnType Type, List<java.sql.Array> allocatedArrays, long[] val)
     throws Exception
       {
@@ -852,6 +898,12 @@ public final class Connection
     throws Exception
       {
         return _DB.alterTableComment(this, Obj);
+      }
+
+    public boolean alterTableComments(Object obj, boolean tableComment, List<Column> columns)
+    throws Exception
+      {
+        return _DB.alterTableComments(this, obj, tableComment, columns);
       }
 
     public boolean alterTableAlterColumnComment(Column Col)
@@ -912,6 +964,12 @@ public final class Connection
     throws Exception
       {
         return _DB.alterTableAddFK(this, FK);
+      }
+
+    public boolean alterTableRenameFK(ForeignKey FK, FKMeta oldFK)
+    throws Exception
+      {
+        return _DB.alterTableRenameFK(this, FK, oldFK);
       }
 
     public boolean alterTableDropIndex(Object Obj, IndexMeta IX)
@@ -1034,10 +1092,10 @@ public final class Connection
           CL.get(i).rollback();
       }
 
-    public boolean moveTableView(Base base, String oldSchemaName)
+    public boolean moveTableView(TildaType type, String srcSchemaName, String srcTableVieName, String dstSchemaName, String dstTableViewName)
     throws Exception
       {
-        return _DB.moveTableView(this, base, oldSchemaName);
+        return _DB.moveTableView(this, type, srcSchemaName, srcTableVieName, dstSchemaName, dstTableViewName);
       }
 
     public boolean renameTableView(Base base, String oldName)

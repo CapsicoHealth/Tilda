@@ -30,6 +30,9 @@ import org.apache.commons.io.output.StringBuilderWriter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import com.google.cloud.bigquery.DatasetId;
+import com.google.cloud.bigquery.jdbc.BigQueryConnection;
+
 import tilda.Migrate;
 import tilda.data.Key_Factory;
 import tilda.data.MaintenanceLog_Data;
@@ -49,6 +52,7 @@ import tilda.db.metadata.SchemaMeta;
 import tilda.db.metadata.TableMeta;
 import tilda.db.metadata.ViewMeta;
 import tilda.db.stores.DBType;
+import tilda.db.stores.PostgreSQL;
 import tilda.enums.ColumnMode;
 import tilda.enums.ColumnType;
 import tilda.enums.DBStringType;
@@ -66,19 +70,22 @@ import tilda.migration.actions.DDLDependencyPreManagement;
 import tilda.migration.actions.SchemaCreate;
 import tilda.migration.actions.TableColumnRename;
 import tilda.migration.actions.TableComment;
+import tilda.migration.actions.TableCommentMulti;
 import tilda.migration.actions.TableCreate;
 import tilda.migration.actions.TableFKAdd;
 import tilda.migration.actions.TableFKDrop;
+import tilda.migration.actions.TableFKRename;
 import tilda.migration.actions.TableIndexAdd;
 import tilda.migration.actions.TableIndexAddCluster;
 import tilda.migration.actions.TableIndexDrop;
 import tilda.migration.actions.TableIndexDropCluster;
 import tilda.migration.actions.TableIndexRename;
+import tilda.migration.actions.FullTextIndexAdd;
 import tilda.migration.actions.TableKeyCreate;
 import tilda.migration.actions.TablePKReplace;
 import tilda.migration.actions.TablePKSwitchType;
 import tilda.migration.actions.TableViewRename;
-import tilda.migration.actions.TableViewSchemaSet;
+import tilda.migration.actions.TableViewMove;
 import tilda.migration.actions.TildaAclAdd;
 import tilda.migration.actions.TildaCatalogAdd;
 import tilda.migration.actions.TildaExtraDDL;
@@ -114,8 +121,12 @@ public class Migrator
       {
         // If ZoneInfo exists in the DB, make sure it's initialized. In migration mode, we don't prep anything. The only DB access is the maintenance log
         // which requires this at a minimum.
-        if (DBMeta.getTableMeta(ZoneInfo_Factory.SCHEMA_LABEL, ZoneInfo_Factory.TABLENAME_LABEL) != null)
+        boolean HasZoneInfo = DBMeta.getTableMeta(ZoneInfo_Factory.SCHEMA_LABEL, ZoneInfo_Factory.TABLENAME_LABEL) != null;
+        boolean HasMaintenanceLog = DBMeta.getTableMeta(MaintenanceLog_Factory.SCHEMA_LABEL, MaintenanceLog_Factory.TABLENAME_LABEL) != null;
+        if (HasZoneInfo == true)
           checkZoneInfo(C, TildaList, DBMeta);
+        else if (HasMaintenanceLog == true)
+          ensureZoneInfoMappingsFromKeys();
         MigrationDataModel migrationData = Migrator.AnalyzeDatabase(C, CheckOnly, TildaList, DBMeta);
         if (migrationData.getActionCount() == 0)
           {
@@ -172,6 +183,27 @@ public class Migrator
           }
       }
 
+    private static void ensureZoneInfoMappingsFromKeys()
+    throws Exception
+      {
+        String zoneId = DateTimeUtil.nowUTC().getZone().getId();
+        if (ZoneInfo_Factory.getEnumerationByValue(zoneId) != null)
+          return;
+
+        Connection Keys = ConnectionPool.get("KEYS");
+        try
+          {
+            ZoneInfo_Factory.initMappings(Keys);
+            ZoneInfo_Factory.init(Keys);
+          }
+        finally
+          {
+            Keys.close();
+          }
+        if (ZoneInfo_Factory.getEnumerationByValue(zoneId) == null)
+          throw new Exception("Cannot log migrations without a ZoneInfo mapping for timezone '" + zoneId + "'. Ensure the KEYS database has the TILDA.ZoneInfo table initialized.");
+      }
+
     private static void doAcl(Connection C, List<Schema> TildaList, DatabaseMeta DBMeta)
     throws Exception
       {
@@ -183,6 +215,8 @@ public class Migrator
     private static void doCatalog(Connection C, List<Schema> TildaList, DatabaseMeta DBMeta)
     throws Exception
       {
+        if (C.getDBType().supportsTildaCatalog() == false)
+          return;
         MigrationAction A = new TildaCatalogAdd(TildaList);
         if (A.isNeeded(C, DBMeta) == true)
           A.process(C);
@@ -311,6 +345,9 @@ public class Migrator
         LOG.info("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
         LOG.info("!!! THE FOLLOWING DATABASE WILL NOW BE MIGRATED:");
         LOG.info("!!!    ==> " + C.getPoolName());
+        LOG.info("!!!    ==> JDBC catalog / job project: " + C.getCatalog());
+        if (C.getDBType() == DBType.BigQuery)
+          LOG.info("!!!    ==> BigQuery default dataset: " + describeBigQueryDefaultDataset(C));
         LOG.info("!!!     ______ ____  ______   ____   ___    ______ __ __ __  __ ____  _____    ___   ");
         LOG.info("!!!    / ____// __ \\/_  __/  / __ ) /   |  / ____// //_// / / // __ \\/ ___/   /__ \\ ");
         LOG.info("!!!   / / __ / / / / / /    / __  |/ /| | / /    / ,<  / / / // /_/ /\\__ \\     / _/ ");
@@ -335,6 +372,22 @@ public class Migrator
           }
       }
 
+    private static String describeBigQueryDefaultDataset(Connection C)
+      {
+        try
+          {
+            DatasetId defaultDataset = C.unwrap(BigQueryConnection.class).getDefaultDataset();
+            if (defaultDataset == null)
+              return "<unset; unqualified dataset references use the query project>";
+            String projectId = defaultDataset.getProject();
+            return (projectId == null ? "<query project>" : projectId) + ":" + defaultDataset.getDataset();
+          }
+        catch (Exception e)
+          {
+            return "<unavailable: " + e.getClass().getSimpleName() + ">";
+          }
+      }
+
     protected static void applyMigration(Connection C, MigrationDataModel migrationData, String[] DependencySchemas, DatabaseMeta DBMeta)
     throws Exception
       {
@@ -348,17 +401,59 @@ public class Migrator
             // - First time run
             // - Infrastructure-level changes in the TILDA schema
             // This code will log migration actions to the MaintenanceLog table, and doing so when nothing exists yet is a challenge since
-            // writing any object to the database requires that:
-            // - the Keys table was created
+            // writing MaintenanceLog objects requires that:
+            // - the central KEYS database contains the MaintenanceLog key definition
             // - if the table uses DATETIME attributes, that the ZoneInfo table was created and was populated with the standard values.
             // . there is an additional wrinkle in that Schemas are not initialized during Migration. This means that ZoneInfo
             // is not initialized either, which will cause errors when trying to write an object with a datetime.
-            // - that the table itself was created as well, including the key configuration
+            // - the target MaintenanceLog table was created
             // When the database is created for the first time, we therefore expect none of this exists and need to track it.
-            boolean existsKeys = DBMeta.getTableMeta(Key_Factory.SCHEMA_LABEL, Key_Factory.TABLENAME_LABEL) != null;
+            String KeysUrl = ConnectionPool.getDBDetails("KEYS");
+            String TargetUrl = ConnectionPool.getDBDetails(C.getPoolId());
+            boolean keysBoundToTarget = KeysUrl != null && KeysUrl.equals(TargetUrl);
+            boolean existsKeys = keysBoundToTarget == false || DBMeta.getTableMeta(Key_Factory.SCHEMA_LABEL, Key_Factory.TABLENAME_LABEL) != null;
             boolean existsMaintenance = DBMeta.getTableMeta(MaintenanceLog_Factory.SCHEMA_LABEL, MaintenanceLog_Factory.TABLENAME_LABEL) != null;
+            boolean maintenanceWillExist = existsMaintenance;
+            if (maintenanceWillExist == false)
+              for (MigrationScript Script : migrationData.getMigrationScripts())
+                for (MigrationAction Action : Script._Actions)
+                  if (MaintenanceLog_Factory.SCHEMA_LABEL.equals(Action._SchemaName) == true && MaintenanceLog_Factory.TABLENAME_LABEL.equals(Action._TableViewName) == true)
+                    maintenanceWillExist = true;
+            if (maintenanceWillExist == true && DBMeta.getTableMeta(ZoneInfo_Factory.SCHEMA_LABEL, ZoneInfo_Factory.TABLENAME_LABEL) == null)
+              ensureZoneInfoMappingsFromKeys();
+
+            Set<MigrationAction> PreappliedMaintenanceLogActions = new HashSet<MigrationAction>();
+            if (existsMaintenance == true)
+              {
+                List<MaintenanceLog_Data> PreflightMaintenanceLog = new ArrayList<MaintenanceLog_Data>();
+                for (MigrationScript Script : migrationData.getMigrationScripts())
+                  for (MigrationAction Action : Script._Actions)
+                    if ((Script._S == null || TextUtil.findElement(DependencySchemas, Script._S._Name, true, 0) == -1)
+                    && MaintenanceLog_Factory.SCHEMA_LABEL.equals(Action.getSchema()) == true && MaintenanceLog_Factory.TABLENAME_LABEL.equals(Action.getTableViewName()) == true)
+                      {
+                        lastAction = Action;
+                        ZonedDateTime startZDT = DateTimeUtil.nowUTC();
+                        if (Action.process(C) == false)
+                          throw new Exception("There was an error with the action '" + Action.getDescription() + "'.");
+                        PreappliedMaintenanceLogActions.add(Action);
+                        if (Script._S != null && "TILDATMP".equalsIgnoreCase(Script._S._Name) == false && existsKeys == true)
+                          PreflightMaintenanceLog.add(MaintenanceLog_Factory.create(C, MaintenanceLog_Data._typeMigration, Action.getSchema(), Action.getTableViewName()
+                                                                                     , startZDT, DateTimeUtil.nowUTC()
+                                                                                     , Action._maintenanceAction, Action._maintenanceObjectType
+                                                                                     , QueryDetails.getLastQuery(), Action.getDescription()
+                                                                                    ));
+                      }
+                if (PreappliedMaintenanceLogActions.isEmpty() == false)
+                  {
+                    C.commit();
+                    for (MaintenanceLog_Data M : PreflightMaintenanceLog)
+                      MaintenanceLog_Factory.writeBatch(C, java.util.Collections.singletonList(M), 2, 1000);
+                    C.commit();
+                  }
+              }
 
             List<MaintenanceLog_Data> MaintenanceLogList = new ArrayList<MaintenanceLog_Data>();
+            List<MaintenanceLog_Data> HashBackfillLogList = new ArrayList<MaintenanceLog_Data>();
             for (MigrationScript S : migrationData.getMigrationScripts())
               {
                 if (S._Actions.isEmpty() == true)
@@ -375,6 +470,11 @@ public class Migrator
                         MaintenanceLog_Factory.writeBatch(C, MaintenanceLogList, 200, 1000);
                         C.commit();
                         MaintenanceLogList.clear();
+                      }
+                    if (PreappliedMaintenanceLogActions.contains(A) == true)
+                      {
+                        lastEntityName = currentEntityName;
+                        continue;
                       }
                     LOG.debug("Applying migration: " + A.getDescription());
                     ZonedDateTime startZDT = DateTimeUtil.nowUTC();
@@ -395,7 +495,7 @@ public class Migrator
                       }
                     else if (Key_Factory.SCHEMA_LABEL.equals(A._SchemaName) == true && Key_Factory.TABLENAME_LABEL.equals(A._TableViewName) == true)
                       {
-                        // If processed Key, commit and mark as existing.
+                        // Commit the key table before later migrations depend on it when this is the KEYS database.
                         C.commit();
                         existsKeys = true;
                       }
@@ -406,13 +506,28 @@ public class Migrator
                         existsMaintenance = true;
                       }
                     /*@formatter:off*/
-                    // We can't log maintenance until we have the Keys and MaintenanceLog table been processed.
-                    if ("TILDATMP".equalsIgnoreCase(S._S._Name) == false && existsKeys == true && existsMaintenance == true)
-                     MaintenanceLogList.add(MaintenanceLog_Factory.create(C, MaintenanceLog_Data._typeMigration, A._SchemaName, A._TableViewName
-                                                                           , startZDT, DateTimeUtil.nowUTC()
-                                                                           , A._maintenanceAction, A._maintenanceObjectType
-                                                                           , QueryDetails.getLastQuery(), A.getDescription()
-                                                                          ));
+                    // Refnums are allocated centrally; the Key table is required only on the database bound to KEYS.
+                    boolean HashBackfill = A instanceof TildaExtraDDL && ((TildaExtraDDL) A).isHashBackfill();
+                    if (HashBackfill == true && JDBCHelper.isRehearsal() == false && "TILDATMP".equalsIgnoreCase(S._S._Name) == false && existsMaintenance == true)
+                      HashBackfillLogList.add(((TildaExtraDDL) A).createHashBackfillLog(C));
+                    else if ("TILDATMP".equalsIgnoreCase(S._S._Name) == false && existsKeys == true && existsMaintenance == true && HashBackfill == false)
+                      {
+                        MaintenanceLog_Data MigrationLog = MaintenanceLog_Factory.create(C, MaintenanceLog_Data._typeMigration, A._SchemaName, A._TableViewName
+                                                                                        , startZDT, DateTimeUtil.nowUTC()
+                                                                                        , A._maintenanceAction, A._maintenanceObjectType
+                                                                                        , QueryDetails.getLastQuery(), A.getDescription()
+                                                                                       );
+                        if (A instanceof TildaExtraDDL)
+                          {
+                            MaintenanceLog_Factory.writeBatch(C, MaintenanceLogList, 200, 1000);
+                            C.commit();
+                            MaintenanceLogList.clear();
+                            MaintenanceLog_Factory.writeBatch(C, java.util.Collections.singletonList(MigrationLog), 2, 1000);
+                            C.commit();
+                          }
+                        else
+                          MaintenanceLogList.add(MigrationLog);
+                      }
                     /*@formatter:on*/
                     // if (A.getClass() == DDLDependencyPreManagement.class)
                     // DdlDepMan = ((DDLDependencyPreManagement) A)._DdlDepMan;
@@ -423,6 +538,13 @@ public class Migrator
                 MaintenanceLog_Factory.writeBatch(C, MaintenanceLogList, 200, 1000);
                 C.commit();
                 MaintenanceLogList.clear();
+              }
+            if (HashBackfillLogList.isEmpty() == false)
+              {
+                int failedIndex = MaintenanceLog_Factory.writeBatch(C, HashBackfillLogList, HashBackfillLogList.size() + 1, 0);
+                if (failedIndex != -1)
+                  throw new Exception("Failed to persist SHA-256 hashes for " + HashBackfillLogList.size() + " migration scripts (batch result " + failedIndex + ").");
+                C.commit();
               }
           }
         catch (Exception E)
@@ -459,6 +581,34 @@ public class Migrator
         List<MigrationAction> Actions = new ArrayList<MigrationAction>();
         List<String> Errors = new ArrayList<String>();
 
+        String Database = CGSQL.getName();
+        boolean HasCompatibleEntity = false;
+        for (Object Obj : S._Objects)
+          if (Obj != null && Obj._FST != FrameworkSourcedType.VIEW && Obj.isCompatibleWith(Database) == true && (Obj._Mode == ObjectMode.NORMAL || Obj._Mode == ObjectMode.DB_ONLY))
+            HasCompatibleEntity = true;
+        for (View V : S._Views)
+          if (V != null && V.isCompatibleWith(Database) == true && (V._Mode == ObjectMode.NORMAL || V._Mode == ObjectMode.DB_ONLY))
+            HasCompatibleEntity = true;
+        if (HasCompatibleEntity == false)
+          return Actions;
+
+        List<String> ExtraDDLResources = new ArrayList<String>();
+        if (S._ExtraDDL != null)
+          {
+            if (S._ExtraDDL._Before != null)
+              for (String ddl : S._ExtraDDL._Before)
+                if (TildaExtraDDL.matchesDatabase(ddl, C.getDBType()) == true)
+                  ExtraDDLResources.add(TildaExtraDDL.getResourcePath(S, ddl));
+            if (S._ExtraDDL._After != null)
+              for (String ddl : S._ExtraDDL._After)
+                if (TildaExtraDDL.matchesDatabase(ddl, C.getDBType()) == true)
+                  ExtraDDLResources.add(TildaExtraDDL.getResourcePath(S, ddl));
+          }
+        TableMeta MaintenanceLogMeta = DBMeta.getTableMeta(MaintenanceLog_Factory.SCHEMA_LABEL, MaintenanceLog_Factory.TABLENAME_LABEL);
+        boolean HasMaintenanceLog = MaintenanceLogMeta != null;
+        boolean HasStatementHash = MaintenanceLogMeta != null && MaintenanceLogMeta.getColumnMeta("statementHash", false) != null;
+        java.util.Map<String, MaintenanceLog_Factory.ScriptHistory> ExtraDDLHistory = MaintenanceLog_Factory.loadLatestHistory(C, S._Name, ExtraDDLResources, HasMaintenanceLog, HasStatementHash);
+
         // Create the schema if not exists
         if (DBMeta.getSchemaMeta(S._Name) == null)
           {
@@ -470,8 +620,8 @@ public class Migrator
 
         if (S._Migration != null) // Are there any migration steps to move tables over to this schema?
           {
-            handleMoves(C, S, DBMeta, Actions);
-            handleRenames(S, DBMeta, Actions);
+            handleMoves(C, S, DBMeta, Actions, Database);
+            handleRenames(S, DBMeta, Actions, Database);
           }
 
         boolean Helpers = false;
@@ -487,8 +637,9 @@ public class Migrator
 
         if (S._ExtraDDL != null && S._ExtraDDL._Before != null)
           for (String ddl : S._ExtraDDL._Before)
+            if (TildaExtraDDL.matchesDatabase(ddl, C.getDBType()) == true)
             {
-              TildaExtraDDL A = new TildaExtraDDL(S, ddl);
+              TildaExtraDDL A = new TildaExtraDDL(S, ddl, ExtraDDLHistory);
               if (A.isNeeded(C, DBMeta) == true)
                 Actions.add(A);
             }
@@ -496,6 +647,8 @@ public class Migrator
         for (Object Obj : S._Objects)
           {
             if (Obj == null)
+              continue;
+            if (Obj.isCompatibleWith(Database) == false)
               continue;
             // No need to migrate unless there is a DB artifact
             if (Obj._FST == FrameworkSourcedType.VIEW || Obj._Mode == ObjectMode.CODE_ONLY || Obj._Mode == ObjectMode.NONE)
@@ -509,7 +662,10 @@ public class Migrator
               Actions.add(new TableCreate(Obj));
             else
               {
-                if (Obj._Description.equalsIgnoreCase(TMeta._Descr) == false)
+                boolean tableCommentMatches = Obj._Description.equalsIgnoreCase(TMeta._Descr);
+                // LOG.debug("Migration metadata comparison (table comment) " + Obj.getFullName() + ": model=[" + Obj._Description + "], database=[" + TMeta._Descr + "], matches=" + tableCommentMatches);
+                TableCommentMulti comments = C.getDBType().supportsBatchTableComments() == true ? new TableCommentMulti(Obj, tableCommentMatches == false) : null;
+                if (comments == null && tableCommentMatches == false)
                   Actions.add(new TableComment(Obj));
 
                 ColumnAlterMulti CAM = new ColumnAlterMulti(C, Obj);
@@ -521,22 +677,35 @@ public class Migrator
                     ColumnMeta CMeta = TMeta.getColumnMeta(Col.getName(), false);
                     if (CMeta == null)
                       {
-                        MigrationNotNull mnn = S._Migration == null ? null : S._Migration.getNotNull(Col);
-                        Actions.add(new ColumnAdd(Col, mnn == null ? null : mnn._Default));
+                        String error = C.getDBType().getAlterColumnAddError(Col);
+                        if (error != null)
+                          Errors.add(error);
+                        else
+                          {
+                            MigrationNotNull mnn = S._Migration == null ? null : S._Migration.getNotNull(Col);
+                            Actions.add(new ColumnAdd(Col, mnn == null ? null : mnn._Default));
+                          }
                       }
                     else
                       {
                         // Check if it's just a change in case for the column name
                         if (Col.getName().equalsIgnoreCase(CMeta._NameOriginal) == true && Col.getName().equals(CMeta._NameOriginal) == false)
                           Actions.add(new TableColumnRename(Col, CMeta._NameOriginal));
-                        if (Col._Description.equalsIgnoreCase(CMeta._Descr) == false)
-                          Actions.add(new ColumnComment(Col));
+                        boolean columnCommentMatches = Col._Description.equalsIgnoreCase(CMeta._Descr);
+                        // LOG.debug("Migration metadata comparison (column comment) " + Col.getFullName() + ": model=[" + Col._Description + "], database=[" + CMeta._Descr + "], matches=" + columnCommentMatches);
+                        if (columnCommentMatches == false)
+                          {
+                            if (comments == null)
+                              Actions.add(new ColumnComment(Col));
+                            else
+                              comments.addColumn(Col);
+                          }
 
                         // Check default values
                         checkDefaultValue(CGSQL, Actions, Col, CMeta);
 
                         // Check arrays
-                        if (CheckArrays(DBMeta, Errors, Col, CMeta) == false)
+                        if (CheckArrays(Errors, Col, CMeta, C.getDBType()) == false)
                           continue;
 
                         if (handleColumnTypes(C, Col, CMeta, Actions, CAM) == true)
@@ -544,15 +713,23 @@ public class Migrator
 
                         if (CMeta._Nullable == 1 && Col._Nullable == false || CMeta._Nullable == 0 && Col._Nullable == true)
                           {
-                            MigrationNotNull mnn = S._Migration == null ? null : S._Migration.getNotNull(Col);
-                            Actions.add(new ColumnAlterNull(Col, mnn == null ? null : mnn._Default));
+                            String error = C.getDBType().getAlterColumnNullError(Col);
+                            if (error != null)
+                              Errors.add(error);
+                            else
+                              {
+                                MigrationNotNull mnn = S._Migration == null ? null : S._Migration.getNotNull(Col);
+                                Actions.add(new ColumnAlterNull(Col, mnn == null ? null : mnn._Default));
+                              }
                           }
                       }
                   }
                 if (CAM.isEmpty() == false)
                   Actions.add(CAM);
+                if (comments != null && comments.isEmpty() == false)
+                  Actions.add(comments);
 
-                if (NeedsDdlDependencyManagement == true)
+                if (NeedsDdlDependencyManagement == true && C.getDBType().supportsDDLDependencyManagement() == true)
                   {
                     DDLDependencyManager DdlDepMan = new DDLDependencyManager(Obj._ParentSchema._Name, Obj._Name, TildaList);
                     MigrationAction A = new DDLDependencyPreManagement(DdlDepMan);
@@ -562,7 +739,7 @@ public class Migrator
                         Actions.add(new DDLDependencyPostManagement(DdlDepMan));
                       }
                   }
-                handleKeys(TildaList, Actions, Errors, Obj, TMeta);
+                handleKeys(TildaList, Actions, Errors, Obj, TMeta, Database, C.getDBType());
 
                 /*
                  * for (String c : Obj._DropOldColumns)
@@ -576,12 +753,14 @@ public class Migrator
                 // if (XXX != Actions.size())
                 // Actions.add(new CommitPoint());
 
-                handleIndices(Actions, Errors, Obj, TMeta);
+                handleIndices(C, Actions, Errors, Obj, TMeta, DBMeta.getSchemaMeta(Obj._ParentSchema._Name), C.getDBType());
               }
           }
         for (View V : S._Views)
           {
             if (V == null)
+              continue;
+            if (V.isCompatibleWith(Database) == false)
               continue;
             // No need to migrate unless there is a DB artifact
             if (V._Mode == ObjectMode.CODE_ONLY || V._Mode == ObjectMode.NONE)
@@ -611,12 +790,15 @@ public class Migrator
 
                     // Main view
                     DDLDependencyManager DdlDepMan = null;
-                    DdlDepMan = new DDLDependencyManager(V._ParentSchema._Name, V._Name, TildaList);
-                    MigrationAction A = new DDLDependencyPreManagement(DdlDepMan);
-                    if (A.isNeeded(C, DBMeta) == true)
-                      Actions.add(A);
-                    else
-                      DdlDepMan = null;
+                    if (C.getDBType().supportsDDLDependencyManagement() == true)
+                      {
+                        DdlDepMan = new DDLDependencyManager(V._ParentSchema._Name, V._Name, TildaList);
+                        MigrationAction A = new DDLDependencyPreManagement(DdlDepMan);
+                        if (A.isNeeded(C, DBMeta) == true)
+                          Actions.add(A);
+                        else
+                          DdlDepMan = null;
+                      }
 
                     /*
                      * // Test if there is an _R view
@@ -645,8 +827,9 @@ public class Migrator
 
         if (S._ExtraDDL != null && S._ExtraDDL._After != null)
           for (String ddl : S._ExtraDDL._After)
+            if (TildaExtraDDL.matchesDatabase(ddl, C.getDBType()) == true)
             {
-              MigrationAction A = new TildaExtraDDL(S, ddl);
+              MigrationAction A = new TildaExtraDDL(S, ddl, ExtraDDLHistory);
               if (A.isNeeded(C, DBMeta) == true)
                 Actions.add(A);
             }
@@ -662,7 +845,8 @@ public class Migrator
             Str.append("\n\nDatabase couldn't be migrated because of errors found:\n");
             for (int i = 0; i < Errors.size(); ++i)
               Str.append("     " + (i + 1) + ": " + Errors.get(i) + ".\n");
-            throw new Exception(Str.toString());
+            LOG.error(Str);
+            throw new Exception("Database couldn't be migrated because of "+Errors.size()+" error(s) found.");
           }
         return Actions;
       }
@@ -684,12 +868,15 @@ public class Migrator
         return false;
       }
 
-    protected static void handleRenames(Schema S, DatabaseMeta DBMeta, List<MigrationAction> Actions)
+    protected static void handleRenames(Schema S, DatabaseMeta DBMeta, List<MigrationAction> Actions, String database)
     throws Exception
       {
         for (MigrationRename MR : S._Migration._Renames)
           if (MR != null)
             {
+              if ((MR._Object != null && MR._Object.isCompatibleWith(database) == false)
+              || (MR._View != null && MR._View.isCompatibleWith(database) == false))
+                continue;
               if (MR._Object != null) // Renaming object or column
                 {
                   if (MR._Column != null) // renaming column
@@ -748,8 +935,8 @@ public class Migrator
                       Actions.add(new TableViewRename(MR._View, VMSrcs.get(0)._ViewName));
                       // Rename table to avoid double-creation later in this loop
                       // i.e., the table didn't exist in this schema when the database was originally scanned (DBMeta).
-                      if (DBMeta.getSchemaMeta(MR._Object._ParentSchema._Name).renameView(DBMeta, VMSrcs.get(0), MR._Object._Name) == false)
-                        throw new Exception("An error occurred: view '" + VMSrcs.get(0)._SchemaName + "." + VMSrcs.get(0)._ViewName + "' is being renamed to '" + MR._Object._Name + "' but seems to already exist there even though we just tested that a second ago and found nothing!");
+                      if (DBMeta.getSchemaMeta(MR._View._ParentSchema._Name).renameView(DBMeta, VMSrcs.get(0), MR._View._Name) == false)
+                        throw new Exception("An error occurred: view '" + VMSrcs.get(0)._SchemaName + "." + VMSrcs.get(0)._ViewName + "' is being renamed to '" + MR._View._Name + "' but seems to already exist there even though we just tested that a second ago and found nothing!");
                     }
                 }
             }
@@ -782,7 +969,7 @@ public class Migrator
           }
       }
 
-    protected static void handleMoves(Connection C, Schema S, DatabaseMeta DBMeta, List<MigrationAction> Actions)
+    protected static void handleMoves(Connection C, Schema S, DatabaseMeta DBMeta, List<MigrationAction> Actions, String database)
     throws Exception
       {
         for (MigrationMove MM : S._Migration._Moves)
@@ -793,41 +980,64 @@ public class Migrator
 
               for (Object obj : MM._Objects) // let's look at tables to transfer
                 {
-                  handleTableMove(S, DBMeta, Actions, MM, obj);
+                  if (obj.isCompatibleWith(database) == true)
+                    handleTableMove(C, S, DBMeta, Actions, MM, obj);
                   for (Object objCloned : obj._Clones)
-                    handleTableMove(S, DBMeta, Actions, MM, objCloned);
+                    if (objCloned.isCompatibleWith(database) == true)
+                      handleTableMove(C, S, DBMeta, Actions, MM, objCloned);
                 }
               for (View v : MM._Views)
                 {
+                  if (v.isCompatibleWith(database) == false)
+                    continue;
                   ViewMeta VMSrc = DBMeta.getViewMeta(MM._Schema, v._Name);
                   ViewMeta VMDest = DBMeta.getViewMeta(S._Name, v._Name);
+                  String newName = null;
+                  if (VMDest == null)
+                    {
+                      newName = S._Migration.hasViewRenameFrom(v._Name);
+                      if (newName != null)
+                        VMDest = DBMeta.getViewMeta(S._Name, newName); // dst table
+                      else
+                        newName = v._Name;
+                    }
+
                   // src view must exist and dst view must not exist (i.e., if it doesn't, it's been migrated previously already).
                   if (VMDest == null && VMSrc != null)
                     {
                       // Add the migration action
-                      Actions.add(new TableViewSchemaSet(v, MM._Schema));
+                      Actions.add(new TableViewMove(MM._Schema, v._Name, S._Name, newName, true));
                       // Transfer view to new schema to avoid double-creation later in this loop
                       // i.e., the table didn't exist in this schema when the database was originally scanned (DBMeta).
-                      if (DBMeta.getSchemaMeta(v._ParentSchema._Name).moveViewMetaFromOtherSchema(DBMeta, VMSrc) == false)
+                      if (DBMeta.getSchemaMeta(S._Name).moveViewMetaFromOtherSchema(DBMeta, VMSrc) == false)
                         throw new Exception("An error occurred: view '" + v._Name + "' is being moved from schema '" + MM._Schema + "' to '" + v._ParentSchema._Name + "' but seems to already exist there even though we just tested that a second ago and found nothing!");
                     }
                 }
             }
       }
 
-    protected static void handleTableMove(Schema S, DatabaseMeta DBMeta, List<MigrationAction> Actions, MigrationMove MM, Object obj)
+    protected static void handleTableMove(Connection C, Schema S, DatabaseMeta DBMeta, List<MigrationAction> Actions, MigrationMove MM, Object obj)
     throws Exception
       {
         TableMeta TMSrc = DBMeta.getTableMeta(MM._Schema, obj._Name); // src table
         TableMeta TMDest = DBMeta.getTableMeta(S._Name, obj._Name); // dst table
+        String newName = null;
+        if (TMDest == null)
+          {
+            newName = S._Migration.hasObjectRenameFrom(obj._Name);
+            if (newName != null)
+              TMDest = DBMeta.getTableMeta(S._Name, newName); // dst table
+            else
+              newName = obj._Name;
+          }
         // src table must exist and dst table must not exist (i.e., if it doesn't, it's been migrated previously already).
         if (TMDest == null && TMSrc != null)
           {
             // Add the migration action
-            Actions.add(new TableViewSchemaSet(obj, MM._Schema));
+            Actions.add(new TableViewMove(MM._Schema, obj._Name, S._Name, newName, false));
             // Transfer table to new schema to avoid double-creation later in this loop
             // i.e., the table didn't exist in this schema when the database was originally scanned (DBMeta).
-            if (DBMeta.getSchemaMeta(obj._ParentSchema._Name).moveTableMetaFromOtherSchema(DBMeta, TMSrc) == false)
+            if (DBMeta.getSchemaMeta(S._Name).moveTableMetaFromOtherSchema(DBMeta, TMSrc) == false)
               throw new Exception("An error occurred: table '" + obj._Name + "' is being moved from schema '" + MM._Schema + "' to '" + obj._ParentSchema._Name + "' but seems to already exist there even though we just tested that a second ago and found nothing!");
           }
       }
@@ -847,17 +1057,12 @@ public class Migrator
           }
 
         //@formatter:off
-        boolean conditionVector = Col.getType() == ColumnType.VECTOR
-                               && (   "bit".equals(Col.getTypeModifier()) && CMeta._TildaType != ColumnType.BOOLEAN
-                                   || "vector".equals(Col.getTypeModifier()) && CMeta._TildaType != ColumnType.VECTOR
-                                   || "halfvec".equals(Col.getTypeModifier()) && CMeta._TypeSql.equalsIgnoreCase("HALFVECTOR") == false
-//                                   || (Col._Size != null && Col._Size != CMeta._Size) // Vectors don't have sizes in the metadata!!!!
-                                  );
+        boolean conditionVector = Col.getType() == ColumnType.VECTOR && C.getDBType().isVectorTypeCompatible(Col, CMeta) == false;
 
         boolean condition1 = Col.isCollection() == false
              && (   Col.getType() == ColumnType.BITFIELD && CMeta._TildaType != ColumnType.INTEGER
                  || Col.getType() == ColumnType.JSON && CMeta._TildaType == ColumnType.STRING // && CMeta._TildaType != ColumnType.JSON
-                 || Col.getType() != ColumnType.BITFIELD && Col.getType() != ColumnType.JSON && Col.getType() != ColumnType.VECTOR && Col.getType() != CMeta._TildaType
+                 || Col.getType() != ColumnType.BITFIELD && Col.getType() != ColumnType.JSON && Col.getType() != ColumnType.VECTOR && C.getDBType().isColumnTypeCompatible(Col, CMeta) == false
                  || conditionVector == true
                 );
 
@@ -887,14 +1092,14 @@ public class Migrator
               {
                 mc = Col._ParentObject._ParentSchema._Migration == null ? null : Col._ParentObject._ParentSchema._Migration.getConversion(Col);
                 if (mc == null)
-                  throw new Exception("Type incompatbility requested for an alter column " + Col.getShortName() + ": cannot alter from " + CMeta._TildaType + " in the database to " + Col.getType() + ".");
+                  throw new Exception("Type incompatbility requested for an alter column " + Col.getShortName() + ": cannot alter from " + CMeta._TildaType + " in the database to " + Col.getType() + " in the model.");
               }
 
             CAM.addColumnAlterType(CMeta, Col, mc);
             NeedsDdlDependencyManagement = true;
           }
         // Else, we could still have a size change and stay within a single STRING DB type
-        else if (!condition2 && Col.isCollection() == false && Col.getType() == ColumnType.STRING)
+        else if (!condition2 && C.getDBType().supportsStringSizeLimits() == true && Col.isCollection() == false && Col.getType() == ColumnType.STRING)
           {
             // The size-based types don't match
             if (C.getDBStringType(CMeta._Size).equals(C.getDBStringType(Col._Size)) == false
@@ -908,35 +1113,40 @@ public class Migrator
                 NeedsDdlDependencyManagement = true;
               }
           }
-        else if (Col.getType() != ColumnType.VECTOR && Col.getType() != CMeta._TildaType)
+        else if (Col.getType() != ColumnType.VECTOR && C.getDBType().isColumnTypeCompatible(Col, CMeta) == false)
           throw new Exception("A type migration for column " + Col.getShortName() + " from " + CMeta._TildaType + " in the database to " + Col.getType() + " is not available: manual migration is required.");
 
         return NeedsDdlDependencyManagement;
       }
 
-    protected static void handleKeys(List<Schema> TildaList, List<MigrationAction> Actions, List<String> Errors, Object Obj, TableMeta TMeta)
+    protected static void handleKeys(List<Schema> TildaList, List<MigrationAction> Actions, List<String> Errors, Object Obj, TableMeta TMeta, String database, DBType Store)
     throws Exception
       {
-        if (Obj._PrimaryKey != null && Obj._PrimaryKey._Autogen == true && Obj._PrimaryKey._Sequence == false && KeysManager.hasKey(Obj.getShortName().toUpperCase()) == false)
-          Actions.add(new TableKeyCreate(Obj));
         Set<String> DroppedFKs = new HashSet<String>();
-        if (differentPrimaryKeys(Obj._PrimaryKey, TMeta._PrimaryKey) == true)
+        if (Store.supportsPrimaryKeys() == true)
           {
-            if (switchingIdentityType(Obj._PrimaryKey, TMeta._PrimaryKey) == true)
-              Actions.add(new TablePKSwitchType(Obj, TMeta));
-            else
+            if (Obj._PrimaryKey != null && Obj._PrimaryKey._Autogen == true && Obj._PrimaryKey._Sequence == false && KeysManager.hasKey(Obj.getShortName().toUpperCase()) == false)
+              Actions.add(new TableKeyCreate(Obj));
+            if (differentPrimaryKeys(Obj._PrimaryKey, TMeta._PrimaryKey) == true)
               {
-                for (FKMeta fk : TMeta._ForeignKeysIn.values())
+                if (switchingIdentityType(Obj._PrimaryKey, TMeta._PrimaryKey) == true)
+                  Actions.add(new TablePKSwitchType(Obj, TMeta));
+                else
                   {
-                    Object OtherObj = CheckForeignKeys(TildaList, Errors, Obj, fk);
-                    if (OtherObj == null)
-                      continue;
-                    Actions.add(new TableFKDrop(OtherObj, fk));
-                    DroppedFKs.add(fk.getSignature());
+                    for (FKMeta fk : TMeta._ForeignKeysIn.values())
+                      {
+                        Object OtherObj = CheckForeignKeys(TildaList, Errors, Obj, fk);
+                        if (OtherObj == null)
+                          continue;
+                        Actions.add(new TableFKDrop(OtherObj, fk));
+                        DroppedFKs.add(fk.getSignature());
+                      }
+                    Actions.add(new TablePKReplace(Obj, TMeta));
                   }
-                Actions.add(new TablePKReplace(Obj, TMeta));
               }
           }
+        if (Store.supportsForeignKeys() == false)
+          return;
 
         // Checking any FK defined in the DB which are not in the Model, so they can be dropped.
         for (FKMeta fk : TMeta._ForeignKeysOut.values())
@@ -949,7 +1159,7 @@ public class Migrator
                 if (FK == null)
                   continue;
                 // LOG.debug("Checking model FK " + FK.getSignature() + ".");
-                if (Sig.equals(FK.getSignature()) == true)
+                if (FK.isEnforcementExceptionFor(database) == false && Sig.equals(FK.getSignature()) == true)
                   {
                     Found = true;
                     break;
@@ -961,7 +1171,7 @@ public class Migrator
         // Checking any FK defined in the Model which are not in the DB, so they can be added.
         for (ForeignKey FK : Obj._ForeignKeys)
           {
-            if (FK == null)
+            if (FK == null || FK.isEnforcementExceptionFor(database) == true)
               continue;
             boolean Found = false;
             String Sig = FK.getSignature();
@@ -969,6 +1179,10 @@ public class Migrator
               if (Sig.equals(fk.getSignature()) == true)
                 {
                   Found = true;
+                  // Same logical FK, but not named as per the convention (e.g., created by an older version or with a default name).
+                  // Names are compared case-insensitively since some databases fold the case of unquoted names.
+                  if (FK._multi == false && fk._Name.equalsIgnoreCase(FK.getName()) == false)
+                    Actions.add(new TableFKRename(FK, fk));
                   break;
                 }
             if (Found == false && FK._multi == false)
@@ -976,8 +1190,80 @@ public class Migrator
           }
       }
 
-    protected static void handleIndices(List<MigrationAction> Actions, List<String> Errors, Object Obj, TableMeta TMeta)
+    protected static void handleTableClusterIndex(List<MigrationAction> Actions, Object Obj, TableMeta TMeta)
       {
+        Index modelCluster = null;
+        for (Index IX : Obj._Indices)
+          if (IX != null && IX._Db == true && IX._Cluster == true)
+            {
+              modelCluster = IX;
+              break;
+            }
+        IndexMeta dbCluster = TMeta.getClusterIndex();
+
+        List<String> modelCols = new java.util.ArrayList<String>();
+        if (modelCluster != null)
+          for (Column C : modelCluster._ColumnObjs)
+            if (C != null)
+              modelCols.add(C.getName());
+        List<String> dbCols = dbCluster == null ? new java.util.ArrayList<String>() : dbCluster.getColumnNames();
+
+        boolean same = modelCols.size() == dbCols.size();
+        for (int i = 0; same == true && i < modelCols.size(); ++i)
+          same = modelCols.get(i).equalsIgnoreCase(dbCols.get(i));
+        if (same == false)
+          {
+            // BigQuery cannot alter clustering through SQL: these actions are executed through the BigQuery client API
+            // (see BigQuery.alterTableIndexAddCluster/DropCluster and BQHelper.setClustering). "Add" also covers a modification
+            // of the cluster columns, since it sets the full new clustering specification.
+            LOG.info("Cluster definition of " + Obj.getFullName() + " differs: model " + modelCols + " vs database " + dbCols + ". Migrating through the BigQuery API.");
+            if (modelCluster != null)
+              Actions.add(new TableIndexAddCluster(modelCluster));
+            else
+              Actions.add(new TableIndexDropCluster(dbCluster));
+          }
+      }
+
+    protected static void handleIndices(Connection C, List<MigrationAction> Actions, List<String> Errors, Object Obj, TableMeta TMeta, SchemaMeta SMeta, DBType Store)
+    throws Exception
+      {
+        boolean supportsRegularIndices = Store.supportsRegularIndices();
+        boolean supportsVectorIndices = Store.supportsVectorIndices();
+        boolean supportsVectorMetadata = Store.supportsVectorIndexMetadata();
+        if (supportsRegularIndices == false)
+          {
+            if (Store.supportsClusterMetadata() == true)
+              handleTableClusterIndex(Actions, Obj, TMeta);
+            if (supportsVectorIndices == false)
+              return;
+            for (Index IX : Obj._Indices)
+              {
+                if (IX == null || IX._Db == false || IX.isVectorIndex() == false || IX.isFullTextIndex() == true)
+                  continue;
+                boolean Found = false;
+                if (supportsVectorMetadata == true)
+                  for (IndexMeta ix : TMeta._Indices.values())
+                    if (IX.getSignature().equals(ix.getSignature()) == true)
+                      {
+                        Found = true;
+                        break;
+                      }
+                if (Found == false)
+                  {
+                    if (Store.hasVectorIndexDataForIndexCreation(C, IX) == false)
+                      {
+                        LOG.info("Deferring vector index '" + IX.getName() + "' on " + Obj.getShortName() + " until the indexed column contains non-empty vectors without NULL elements.");
+                        continue;
+                      }
+                    IndexMeta existingByName = TMeta.getIndexMeta(IX.getName());
+                    if (existingByName != null && existingByName._VectorIndex == true)
+                      Actions.add(new TableIndexDrop(Obj, existingByName));
+                    Actions.add(new TableIndexAdd(IX));
+                  }
+              }
+            return;
+          }
+
         // Cleaning any Indices that share the same signature, but differing names. Cleaning up Indices that are not unique, but share a name defined in the schema.
         Set<String> DroppedSignatures = new HashSet<String>(); // Dropped Signatures
 
@@ -986,16 +1272,8 @@ public class Migrator
         TableIndexDropCluster TIDC = null;
         for (Index IX : Obj._Indices)
           {
-            if (IX == null || IX._Db == false)
+            if (IX == null || IX._Db == false || IX.isFullTextIndex() == true)
               continue;
-            if (Obj._Name.equalsIgnoreCase("UserPlanSubscription") == true)
-              {
-                if (IX._SubQuery != null)
-                  {
-                    Query Q = IX._SubQuery.getQuery(DBType.Postgres);
-                    LOG.debug("Index " + IX._Name + "; " + IX.getSignature() + "; " + Q._ClauseStatic);
-                  }
-              }
             // Checking for dropped indices
             for (IndexMeta ix : TMeta._Indices.values())
               {
@@ -1051,7 +1329,7 @@ public class Migrator
         // Checking any Indices which are not in the DB, so they can be added.
         for (Index IX : Obj._Indices)
           {
-            if (IX == null || IX._Db == false)
+            if (IX == null || IX._Db == false || IX.isFullTextIndex() == true)
               continue;
             boolean Found = false;
             String Sig = IX.getSignature();
@@ -1081,13 +1359,32 @@ public class Migrator
               }
             if (Found == false)
               {
+                if (IX.isVectorIndex() == true && Store.hasVectorIndexDataForIndexCreation(C, IX) == false)
+                  {
+                    LOG.info("Deferring vector index '" + IX.getName() + "' on " + Obj.getShortName() + " until the indexed column contains non-empty vectors without NULL elements.");
+                    continue;
+                  }
                 IndexMeta IMeta = TMeta.getIndexMeta(IX.getName()); // Try case-sensitive fashion
                 IndexMeta IMeta2 = TMeta.getIndexMeta(IX.getName().toLowerCase()); // Try case-insensitive fashion
                 if (IMeta != null && IMeta2 != null)
                   Actions.add(new TableIndexDrop(Obj, IMeta));
                 if (IMeta2 != null)
                   Actions.add(new TableIndexDrop(Obj, IMeta2));
-                Actions.add(new TableIndexAdd(IX));
+
+                // Before blindly issuing a "CREATE INDEX IF NOT EXISTS", make sure no OTHER table in this schema
+                // already owns an index with this name. Index names are unique per-schema (not per-table) in
+                // databases like Postgres, so if some other table (e.g., an old renamed/backup copy of this one)
+                // already has an index by this name, the CREATE would silently do nothing on THIS table, and we'd
+                // otherwise re-attempt (and re-fail) this exact same "fix" on every single migration run forever,
+                // without ever raising a flag about it.
+                String OtherTable = SMeta == null ? null : SMeta.findIndexOwner(IX.getName(), TMeta._TableName);
+                if (OtherTable != null)
+                  Errors.add("Index '" + IX.getName() + "' is needed on " + Obj.getShortName()
+                  + " but already exists on '" + TMeta._SchemaName+"."+OtherTable + "'. "
+                  + "This is often caused by a renamed/backup copy of the table that still holds the original index name. "
+                  + "Please rename or drop the conflicting index.");
+                else
+                  Actions.add(new TableIndexAdd(IX));
               }
           }
 
@@ -1120,6 +1417,78 @@ public class Migrator
                 Actions.add(new TableIndexDrop(Obj, ix));
               }
           }
+
+        handleFullTextIndices(C, Actions, Errors, Obj, TMeta, SMeta, Store);
+      }
+
+    private static void handleFullTextIndices(Connection C, List<MigrationAction> Actions, List<String> Errors, Object Obj, TableMeta TMeta, SchemaMeta SMeta, DBType Store)
+    throws Exception
+      {
+        boolean hasFullText = false;
+        for (Index IX : Obj._Indices)
+          if (IX != null && IX._Db == true && IX.isFullTextIndex() == true)
+            {
+              hasFullText = true;
+              break;
+            }
+        if (hasFullText == false)
+          return;
+        if (Store instanceof PostgreSQL == false)
+          return;
+
+        for (Index IX : Obj._Indices)
+          {
+            if (IX == null || IX._Db == false || IX.isFullTextIndex() == false)
+              continue;
+
+            PostgreSQL.FullTextIndexMetadata metadata = PostgreSQL.loadFullTextIndexMetadata(C, IX);
+            if (metadata.matches(IX) == true)
+              continue;
+
+            boolean rebuild = false;
+            if (metadata._ArtifactExists == true)
+              {
+                if (metadata.isOwnedGeneratedTsvector() == false)
+                  {
+                    Errors.add("Full-text artifact '" + IX.getFullTextDetails("postgres")._TsvectorColumn + "' on " + Obj.getFullName()
+                    + " exists but is not a stored generated tsvector owned by a full-text definition; refusing to alter it.");
+                    continue;
+                  }
+                rebuild = true;
+              }
+
+            String otherTable = SMeta == null ? null : SMeta.findIndexOwner(IX.getName(), TMeta._TableName);
+            if (otherTable != null)
+              {
+                Errors.add("Full-text index '" + IX.getName() + "' is needed on " + Obj.getShortName()
+                + " but an index with that name already exists on '" + TMeta._SchemaName + "." + otherTable + "'. Rename or drop the conflicting index.");
+                continue;
+              }
+
+            IndexMeta localName = getIndexMetaIgnoreCase(TMeta, IX.getName());
+            if (localName != null && metadata.hasIndexNamed(localName._Name) == false)
+              {
+                Errors.add("Full-text index '" + IX.getName() + "' on " + Obj.getFullName()
+                + " conflicts with an existing index on a different artifact column.");
+                continue;
+              }
+            if (rebuild == false && metadata.hasIndexNamed(IX.getName()) == true && metadata.hasEquivalentGinIndex() == false)
+              {
+                Errors.add("Full-text index name '" + IX.getName() + "' on " + Obj.getFullName()
+                + " is occupied by an index that is not a valid single-column GIN index; refusing to overwrite it.");
+                continue;
+              }
+
+            Actions.add(new FullTextIndexAdd(IX, rebuild));
+          }
+      }
+
+    private static IndexMeta getIndexMetaIgnoreCase(TableMeta TMeta, String name)
+      {
+        for (IndexMeta index : TMeta._Indices.values())
+          if (index._Name.equalsIgnoreCase(name) == true)
+            return index;
+        return null;
       }
 
 
@@ -1204,6 +1573,16 @@ public class Migrator
         List<MigrationDrops> drops = new ArrayList<MigrationDrops>();
         if (s._Dynamic == true)
           return drops;
+        String Database = SQlCodeGen.getName();
+        boolean HasCompatibleEntity = false;
+        for (Object Obj : s._Objects)
+          if (Obj != null && Obj._FST != FrameworkSourcedType.VIEW && Obj.isCompatibleWith(Database) == true && (Obj._Mode == ObjectMode.NORMAL || Obj._Mode == ObjectMode.DB_ONLY))
+            HasCompatibleEntity = true;
+        for (View V : s._Views)
+          if (V != null && V.isCompatibleWith(Database) == true && (V._Mode == ObjectMode.NORMAL || V._Mode == ObjectMode.DB_ONLY))
+            HasCompatibleEntity = true;
+        if (HasCompatibleEntity == false)
+          return drops;
         SchemaMeta sm = DBMeta.getSchemaMeta(s.getShortName());
         if (sm != null)
           {
@@ -1212,13 +1591,15 @@ public class Migrator
                 Object obj = s.getObject(tm._TableName);
                 if (obj == null)
                   drops.add(new tilda.migration.drops.TableDrop(tm));
+                else if (obj.isCompatibleWith(Database) == false)
+                  continue;
                 else
                   {
                     // for (IndexMeta im : tm.getIndexMetas())
                     // if (obj.getIndex(im._Name) == null)
                     // drops.add(new tilda.migration.drops.IndexDrop(im));
                     for (ColumnMeta cm : tm.getColumnMetaList())
-                      if (obj.getColumn(cm._NameOriginal) == null)
+                      if (obj.getColumn(cm._NameOriginal) == null && "tsvector".equalsIgnoreCase(cm._TypeName) == false)
                         drops.add(new tilda.migration.drops.ColumnDrop(cm));
                   }
               }
@@ -1241,7 +1622,9 @@ public class Migrator
         : Col.getType() == ColumnType.DATE || Col.getType() == ColumnType.DATETIME || Col.getType() == ColumnType.DATETIME_PLAIN || Col.getType() == ColumnType.CHAR || Col.getType() == ColumnType.STRING
         ? ValueHelper.printValueSQL(sqlGen, Col.getName(), Col.getType(), Col.isCollection(), Col._DefaultCreateValue._Value)
         : Col._DefaultCreateValue._Value;
+        String defaultValueModel = defaultValue;
         String defaultValueDB = CMeta._Default;
+        String defaultValueDBRaw = defaultValueDB;
         defaultValueDB = cleanDefaultValue(Col, defaultValueDB);
         // The "UNDEFINED" value is 1111-11-11, but with timezones, it can change inside the database. So we truncate to 10 characters so we get '1111-11-11'
         if (Col.getType() == ColumnType.DATE || Col.getType() == ColumnType.DATETIME || Col.getType() == ColumnType.DATETIME_PLAIN)
@@ -1251,12 +1634,19 @@ public class Migrator
               defaultValueDB = defaultValueDB.substring(0, 10);
             }
         defaultValue = cleanDefaultValue(Col, defaultValue);
-        if (defaultValue == null && defaultValueDB != null
-        || defaultValue != null && defaultValue.equalsIgnoreCase(defaultValueDB) == false)
+        boolean defaultMatches = defaultValue == null && defaultValueDB == null
+        || defaultValue != null && defaultValue.equalsIgnoreCase(defaultValueDB);
+        // LOG.debug("Migration metadata comparison (column default) " + Col.getFullName() + ": model=[" + defaultValueModel + "], modelNormalized=[" + defaultValue + "], database=[" + defaultValueDBRaw + "], databaseNormalized=[" + defaultValueDB + "], matches=" + defaultMatches);
+        if (defaultMatches == false)
           Actions.add(new ColumnDefault(Col));
       }
 
     protected static String cleanDefaultValue(Column Col, String defaultValueDB)
+      {
+        return cleanDefaultValue(Col.getType(), defaultValueDB);
+      }
+
+    protected static String cleanDefaultValue(ColumnType columnType, String defaultValueDB)
       {
         if (defaultValueDB != null)
           {
@@ -1265,19 +1655,54 @@ public class Migrator
             int i = defaultValueDB.lastIndexOf("::");
             if (i != -1)
               defaultValueDB = defaultValueDB.substring(0, i);
-            if (ColumnType.isNumber(Col.getType()) == true)
+            if ("NULL".equalsIgnoreCase(defaultValueDB.trim()) == true)
+              return null;
+            if (ColumnType.isNumber(columnType) == true)
               {
                 if (defaultValueDB.startsWith("'") == true)
                   defaultValueDB = defaultValueDB.substring(1);
                 if (defaultValueDB.endsWith("'") == true)
                   defaultValueDB = defaultValueDB.substring(0, defaultValueDB.length() - 1);
               }
-            if (defaultValueDB.startsWith("(") == true)
-              defaultValueDB = defaultValueDB.substring(1);
-            if (defaultValueDB.endsWith(")") == true)
-              defaultValueDB = defaultValueDB.substring(0, defaultValueDB.length() - 1);
+            while (defaultValueDB.startsWith("(") == true)
+              {
+                int closingParenthesis = findClosingParenthesis(defaultValueDB, 0);
+                if (closingParenthesis == defaultValueDB.length() - 1)
+                  defaultValueDB = defaultValueDB.substring(1, defaultValueDB.length() - 1);
+                else if (closingParenthesis == -1)
+                  defaultValueDB = defaultValueDB.substring(1);
+                else
+                  break;
+              }
           }
         return defaultValueDB;
+      }
+
+    private static int findClosingParenthesis(String value, int openingIndex)
+      {
+        int depth = 0;
+        char quote = 0;
+        for (int i = openingIndex; i < value.length(); ++i)
+          {
+            char c = value.charAt(i);
+            if (quote != 0)
+              {
+                if (c == quote)
+                  {
+                    if (i + 1 < value.length() && value.charAt(i + 1) == quote)
+                      ++i;
+                    else
+                      quote = 0;
+                  }
+              }
+            else if (c == '\'' || c == '"')
+              quote = c;
+            else if (c == '(')
+              ++depth;
+            else if (c == ')' && --depth == 0)
+              return i;
+          }
+        return -1;
       }
 
     private static Object CheckForeignKeys(List<Schema> TildaList, List<String> Errors, Object Obj, FKMeta fk)
@@ -1291,16 +1716,16 @@ public class Migrator
         return OtherObj;
       }
 
-    private static boolean CheckArrays(DatabaseMeta DBMeta, List<String> Errors, Column Col, ColumnMeta CMeta)
+    private static boolean CheckArrays(List<String> Errors, Column Col, ColumnMeta CMeta, DBType Store)
       {
-        if (DBMeta.supportsArrays() == true)
+        if (Store.isColumnArrayCompatible(Col, CMeta) == false)
           {
-            if (CMeta.isArray() == false && Col.isCollection() == true && Col.getType() != ColumnType.JSON && Col.getType() != ColumnType.VECTOR)
+            if (CMeta.isArray() == false)
               {
                 Errors.add("The application's data model defines the column '" + Col.getShortName() + "' as an array, but it's not an array in the DB. The database needs to be migrated manually.");
                 return false;
               }
-            else if (CMeta.isArray() == true && (Col.isCollection() == false || Col.getType() == ColumnType.JSON || Col.getType() == ColumnType.VECTOR))
+            else
               {
                 Errors.add("The application's data model defines the column '" + Col.getShortName() + "' as a base type, but it's an array in the DB. The database needs to be migrated manually.");
                 return false;

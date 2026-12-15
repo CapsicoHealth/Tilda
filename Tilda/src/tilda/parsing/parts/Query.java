@@ -26,6 +26,7 @@ import org.apache.logging.log4j.Logger;
 
 import com.google.gson.annotations.SerializedName;
 
+import tilda.annotations.SchemaDoc;
 import tilda.db.stores.DBType;
 import tilda.enums.ColumnType;
 import tilda.generation.java8.Helper;
@@ -38,7 +39,9 @@ public class Query
     protected static final Logger LOG = LogManager.getLogger(Query.class.getName());
 
     /*@formatter:off*/
+    @SchemaDoc(description = "Database type this clause applies to; '*' applies to all supported databases.", required = true)
     @SerializedName("db"    ) public final String   _DB    ;
+    @SchemaDoc(description = "SQL clause used by this query, with TILDA parameter/column syntax.", required = true)
     @SerializedName("clause") public       String   _Clause;
     /*@formatter:on*/
 
@@ -121,7 +124,7 @@ public class Query
      * Taking patterns as <token>(.<token>)? not followed by a '(' or a '\'' to delimit what is most likely
      * a column name, or a "table.column" string that is not a function call, or a string.
      */
-    private static final Pattern _ComplexColRegex = Pattern.compile("\\b([a-zA-Z]\\w+(\\.[a-zA-Z]\\w+)+)\\s*(?!\\(|')\\b");
+    private static final Pattern _ComplexColRegex = Pattern.compile("\\b([a-zA-Z]\\w*(\\.[a-zA-Z]\\w*)+)\\s*(?!\\(|')\\b");
 
     public boolean validate(ParserSession PS, Base ParentObject, String OwnerObjName)
       {
@@ -220,7 +223,7 @@ public class Query
             else if (m._type == 'C')
               {
                 ReferenceHelper R = ReferenceHelper.parseColumnReference(m._name, ParentObject);
-                Column C = R.resolveAsColumn(PS, "Object '"+OwnerObjName+"'", "subWhereclause '" + _Clause + "'", false);
+                Column C = R.resolveAsColumn(PS, "Object '"+OwnerObjName+"'", "subWhereclause '" + _Clause + "'", false, null);
                 if (C == null)
                  continue;
                 // if (C.isCollection() == true)

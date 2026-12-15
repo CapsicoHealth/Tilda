@@ -158,7 +158,7 @@ public class TildaData implements CodeGenTildaData
             Out.println("   transient String _" + C.getName() + ";");
             if (C.isJSONColumn() == true)
               Out.println("   @SerializedName(\"" + C.getName() + "\"" + ")");
-
+            
             String jsonClassNameRootPath = SameAsHelper.getPathToRootJsonColClass(C);
             if (C.isCollection() == false)
               Out.println("   " + jsonClassNameRootPath + C._JsonSchema._TypeName + " _" + C.getName() + "Obj;");
@@ -405,6 +405,10 @@ public class TildaData implements CodeGenTildaData
                 Out.println("        return _" + C.getName() + "Obj;");
                 Out.println("      }");
               }
+            Out.println("   public final String get" + TextUtil.capitalizeFirstCharacter(C.getName()) + "AsString()");
+            Out.println("      {");
+            Out.println("        return _" + C.getName() + ";");
+            Out.println("      }");
           }
         // Other non-collection columns
         else if (C.isCollection() == false)
@@ -502,7 +506,7 @@ public class TildaData implements CodeGenTildaData
         String jsonClassNameRootPath = SameAsHelper.getPathToRootJsonColClass(C);
         if (C._JsonSchema != null && C.isCollection() == true && C._JsonSchema._reusedJsonSchema == null)
           {
-            Out.println("   protected static final java.lang.reflect.Type LIST_TYPE_" + C._JsonSchema._TypeName + " = new com.google.gson.reflect.TypeToken<ArrayList<" + jsonClassNameRootPath + C._JsonSchema._TypeName + ">>(){}.getType();");
+            Out.println("   public static final java.lang.reflect.Type LIST_TYPE_" + C._JsonSchema._TypeName + " = new com.google.gson.reflect.TypeToken<ArrayList<" + jsonClassNameRootPath + C._JsonSchema._TypeName + ">>(){}.getType();");
             Out.println();
           }
 
@@ -704,6 +708,8 @@ public class TildaData implements CodeGenTildaData
                     Out.println("       if (_" + C.getName() + ".contains(v) == false)");
                   else if (C.isList() == true)
                     Out.println("       if (pos >= _" + C.getName() + ".size() || _" + C.getName() + ".get(pos).equals(v) == false)");
+                  else if (C.getType() == ColumnType.NUMERIC)
+                    Out.println("       if (__Init == InitMode.CREATE || _" + C.getName() + " == null || v.compareTo(_" + C.getName() + ") != 0)");
                   else
                     Out.println("       if (__Init == InitMode.CREATE || _" + C.getName() + " == null || v != _" + C.getName() + ")");
                   Out.println("        {");
@@ -1047,9 +1053,9 @@ public class TildaData implements CodeGenTildaData
         if (C._Mode != ColumnMode.CALCULATED)
           {
             // If the set method was called explicitly, we have to make sure the "changes" flag is set, even if the column was null by default.
-            Out.println("       __Changes.or(" + Mask + ");");
             Out.println("       if (__Nulls.intersects(" + Mask + ") == true) // already NULL");
             Out.println("        return;");
+            Out.println("       __Changes.or(" + Mask + ");");
             Out.println("       __Nulls.or(" + Mask + ");");
           }
 
@@ -1860,20 +1866,21 @@ public class TildaData implements CodeGenTildaData
           if (C != null)
             {
               String Mask = Helper.getRuntimeMask(C);
-              String Pad = O._PadderColumnNames.getPad(C.getName());
+              String colName = C.getName() + (C.getType() == ColumnType.JSON && C._JsonSchema != null ? "Obj" : "");
+              String Pad = O._PadderColumnNames.getPad(colName);
               if (C._Nullable == true)
-                Out.print("       if (__Nulls.intersects(" + Mask + ") == true || _" + C.getName() + Pad + "==null)\n"
+                Out.print("       if (__Nulls.intersects(" + Mask + ") == true || _" + colName + Pad + "==null)\n"
                 + "        Dst.setNull" + TextUtil.capitalizeFirstCharacter(Helper.getSystemMappedColumnName(C)) + Pad + "();\n"
                 + "       else\n "); // extra space to indent next line
               else if (true == C._Invariant)
                 {
-                  Out.print("       if (__Init == InitMode.CREATE && _" + C.getName() + Pad + " != null)\n "); // extra space to indent next line
+                  Out.print("       if (__Init == InitMode.CREATE && _" + colName + Pad + " != null)\n "); // extra space to indent next line
                 }
               else
                 {
-                  Out.print("       if (_" + C.getName() + Pad + " != null)\n "); // extra space to indent next line
+                  Out.print("       if (_" + colName + Pad + " != null)\n "); // extra space to indent next line
                 }
-              Out.println("       Dst.set" + TextUtil.capitalizeFirstCharacter(Helper.getSystemMappedColumnName(C)) + Pad + "(_" + C.getName() + Pad + ");");
+              Out.println("       Dst.set" + TextUtil.capitalizeFirstCharacter(Helper.getSystemMappedColumnName(C)) + Pad + "(_" + colName + Pad + ");");
 
               if ((C.getType() == ColumnType.DATETIME || C.getType() == ColumnType.DATETIME_PLAIN) && C.isJSONColumn() == true)
                 Out.println("       Dst.Str_" + C.getName() + " = Str_" + C.getName() + ";");

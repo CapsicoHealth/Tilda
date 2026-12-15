@@ -21,6 +21,7 @@ import java.util.Set;
 
 import com.google.gson.annotations.SerializedName;
 
+import tilda.annotations.SchemaDoc;
 import tilda.enums.FrameworkSourcedType;
 import tilda.enums.ValidationStatus;
 import tilda.parsing.ParserSession;
@@ -33,15 +34,21 @@ public class JsonSchema
       }
 
     /*@formatter:off*/
+    @SchemaDoc(description = "The generated nested Java class name for this JSON structure.", required = true)
     @SerializedName("typeName"   ) public String         _TypeName   ;
+    @SchemaDoc(description = "Alternate/legacy form of 'description'; only one of the two may be specified.")
     @SerializedName("descr"      ) public String         _Descr      ;
+    @SchemaDoc(description = "Description of this JSON structure; mutually exclusive with 'descr'.")
+    @SerializedName("description") public String         _Description;
+    @SchemaDoc(description = "The fields making up this JSON structure.", required = true)
     @SerializedName("fields"     ) public JsonField[]    _Fields     ;
+    @SchemaDoc(description = "Optional custom validation rule for instances of this JSON structure.")
     @SerializedName("validation" ) public JsonValidation _Validation ;
     /*@formatter:on*/
 
-    private transient ValidationStatus _Validated     = ValidationStatus.NONE;
-    transient public Column     _parentColumn;
-    transient public JsonSchema _reusedJsonSchema;
+    private transient ValidationStatus _Validated = ValidationStatus.NONE;
+    transient public Column            _parentColumn;
+    transient public JsonSchema        _reusedJsonSchema;
 
     public JsonSchema(JsonSchema js)
       {
@@ -66,16 +73,25 @@ public class JsonSchema
 
         _parentColumn = C;
 
+
+        if (TextUtil.isNullOrEmpty(_Description) == false && TextUtil.isNullOrEmpty(_Descr) == false)
+          {
+            PS.AddError("Column '" + C.getFullName() + "' defined a jsonSchema with both 'descr' and 'description': only one is valid.");
+            Success = false;
+          }
+        else if (TextUtil.isNullOrEmpty(_Description) == false)
+          _Descr = _Description;
+
         if (TextUtil.isNullOrEmpty(_TypeName) == true)
           {
             PS.AddError("Column '" + C.getFullName() + "' defined a jsonSchema without a typeName.");
             Success = false;
           }
-
+        
         // With views, the jsonSchema is reused. If "reused" has been set already, don't do it again!
         if (_reusedJsonSchema == null)
           {
-            _reusedJsonSchema = getReusedJsonFieldTypeColumn(C, _TypeName);
+            _reusedJsonSchema = getReusedJsonFieldTypeColumn(PS, C, _TypeName);
             if (_reusedJsonSchema == this)
               _reusedJsonSchema = null;
           }
@@ -93,6 +109,12 @@ public class JsonSchema
             String prefix = _reusedJsonSchema._parentColumn._ParentObject.getBaseName() + ".";
             if (_TypeName.startsWith(prefix) == true)
               _TypeName = _TypeName.substring(prefix.length());
+            else
+              {
+                prefix = _reusedJsonSchema._parentColumn.getFullName() + ".";
+                if (_TypeName.startsWith(prefix) == true)
+                 _TypeName = _TypeName.substring(prefix.length());
+              }
           }
         else if (_Fields == null || _Fields.length == 0)
           {
@@ -133,12 +155,12 @@ public class JsonSchema
 
         if (Success == true)
           {
-            if (_Validation != null && _Validation.validate(PS, C) == false)
+            if (_Validation != null && _Validation.validate(PS, C, this) == false)
               Success = false;
           }
 
         _Validated = Success ? ValidationStatus.SUCCESS : ValidationStatus.FAIL;
-        
+
         return Success;
       }
 
@@ -154,15 +176,41 @@ public class JsonSchema
      * @param typeName
      * @return
      */
-    protected static JsonSchema getReusedJsonFieldTypeColumn(Column col, String typeName)
+    protected static JsonSchema getReusedJsonFieldTypeColumn(ParserSession PS, Column col, String typeName)
       {
+        // Short cut if the type name is trans-schema. It must be of the form ".*\.data\.<schema>.<object>.<column>.<jsonSchemaTypeName>".
+        // We can parse and if we have at least 5 parts separated by a ".", then the last 4 parts are the schema, object, column and jsonSchemaTypeName.
+        // We can then look for the object in the schema and then look for the jsonSchema in the object.
+        String[] parts = typeName.split("\\.");
+        if (parts.length >= 6 && parts[parts.length - 5].equals("data") == true)
+          {
+            // The package name is the substring up to and including the ".data" part, which is the 5th to last part.
+            // The schema name is the 2nd to last part, the object name is the last part, and the jsonSchema type name is the last part. 
+            String packageName = typeName.substring(0, typeName.indexOf(".data.") + 5);
+            String schemaName = parts[parts.length - 4];
+            String objectName = parts[parts.length - 3];
+            String columnName = parts[parts.length - 2];
+            String jsonSchemaTypeName = parts[parts.length - 1];
+            Column C = PS.getColumn(packageName, schemaName, objectName, columnName);
+            if (C != null && C._JsonSchema != null && C._JsonSchema._TypeName.equals(jsonSchemaTypeName) == true)
+             return C._JsonSchema;
+          }
+        if (parts.length >= 3)
+         {
+           PS.AddError("Column '" + col.getFullName() + "' is attempting to reuse jsonSchema '" + typeName + "' but that type cannot be found. Make sure you use the format <packageName>.data.<schema>.<object>.<column>.<jsonSchemaTypeName>.");
+           return null;
+         }
+
+        
+        
+        // First let's look at the column itself, in case it is referring to a jsonSchema with the same type name.
         if (col != null && col._JsonSchema != null)
           {
             JsonSchema js = checkJsonSchemaTypeName(col._JsonSchema, typeName, true);
             if (js != null)
               return js;
           }
-
+        // Then let's look at other columns in the same object, in case they are referring to a jsonSchema with the same type name.
         for (Column c : col._ParentObject._Columns)
           {
             if (c == null)
@@ -177,12 +225,12 @@ public class JsonSchema
               }
 
           }
+        
+        // Then let's look at other objects in the same schema 
         for (Object obj : col._ParentObject._ParentSchema._Objects)
           {
             if (obj == null || obj._FST != FrameworkSourcedType.NONE)
               continue;
-            if (obj == col._ParentObject)
-              break;
             if (typeName.startsWith(obj.getBaseName() + ".") == false)
               continue;
             for (Column c : obj._Columns)
@@ -192,6 +240,8 @@ public class JsonSchema
                   if (js != null)
                     return js;
                 }
+            if (obj == col._ParentObject)
+              break;
           }
         return null;
       }
@@ -207,7 +257,11 @@ public class JsonSchema
             if (f != null && f._JsonSchema != null)
               {
                 JsonSchema js = checkJsonSchemaTypeName(f._JsonSchema, typeName, false);
-                if (js != null)
+                // if there is a recursive pattern here, then there can be a field that references the same jsonSchema type name 
+                // as the parent, so we need to check for that and not return it. A proper reuse means the fields are empty, 
+                // so we check for that. Checking otherwise for js != jsonSchema is dangerous because it can be a different 
+                // instance of the same jsonSchema type name, which is valid.
+                if (js != null && (js._Fields == null || js._Fields.length == 0) == false)
                   return js;
               }
         return null;

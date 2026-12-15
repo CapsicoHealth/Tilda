@@ -6,19 +6,32 @@ package tilda.utils.gcp;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.api.client.json.gson.GsonFactory;
+import com.google.api.client.util.Data;
 import com.google.api.gax.paging.Page;
+import com.google.api.services.bigquery.Bigquery;
+import com.google.auth.http.HttpCredentialsAdapter;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQuery.DatasetListOption;
 import com.google.cloud.bigquery.BigQuery.TableListOption;
 import com.google.cloud.bigquery.BigQueryException;
 import com.google.cloud.bigquery.BigQueryOptions;
+import com.google.cloud.bigquery.Clustering;
 import com.google.cloud.bigquery.CopyJobConfiguration;
 import com.google.cloud.bigquery.Dataset;
 import com.google.cloud.bigquery.DatasetInfo;
@@ -28,9 +41,12 @@ import com.google.cloud.bigquery.FieldValue;
 import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.FormatOptions;
 import com.google.cloud.bigquery.Job;
+import com.google.cloud.bigquery.JobException;
 import com.google.cloud.bigquery.JobId;
 import com.google.cloud.bigquery.JobInfo;
 import com.google.cloud.bigquery.JobInfo.WriteDisposition;
+import com.google.cloud.bigquery.JobStatistics;
+import com.google.cloud.bigquery.JobStatus;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardSQLTypeName;
@@ -53,11 +69,317 @@ import tilda.types.ColumnDefinition;
 import tilda.utils.CollectionUtil;
 import tilda.utils.DateTimeUtil;
 import tilda.utils.DurationUtil;
+import tilda.utils.NumberFormatUtil;
 import tilda.utils.TextUtil;
 
 public class BQHelper
   {
     protected static final Logger LOG = LogManager.getLogger(BQHelper.class.getName());
+
+    /**
+     * Tracks top-level runQuery attempts, including failed attempts but excluding script child jobs.
+     * Share across workers and read the complete total only after they finish. A null total means
+     * statistics were unavailable or the sum overflowed. The known-byte sum can also be read while
+     * workers are running, but is then only a snapshot and cannot establish completeness.
+     * Detailed diagnostics are optional and disabled by default; they retain job IDs and SQL in memory.
+     */
+    public static final class BilledBytesTracker
+      {
+        private final AtomicLong    _total      = new AtomicLong();
+        private final AtomicLong    _jobCount   = new AtomicLong();
+        private final AtomicBoolean _incomplete = new AtomicBoolean();
+        private final List<QueryAttempt> _attempts;
+
+        public BilledBytesTracker()
+          {
+            this(false);
+          }
+
+        /** Enable diagnostics before submitting any queries in the tracked workflow. */
+        public BilledBytesTracker(boolean enableDiagnostics)
+          {
+            _attempts = enableDiagnostics == true ? Collections.synchronizedList(new ArrayList<QueryAttempt>()) : null;
+          }
+
+        public boolean isDiagnosticsEnabled()
+          {
+            return _attempts != null;
+          }
+
+        private QueryAttempt start(String query)
+          {
+            _jobCount.incrementAndGet();
+            if (_attempts == null)
+              return null;
+            QueryAttempt attempt = new QueryAttempt(query);
+            _attempts.add(attempt);
+            return attempt;
+          }
+
+        private List<QueryAttempt> snapshot()
+          {
+            synchronized (_attempts)
+              {
+                return new ArrayList<QueryAttempt>(_attempts);
+              }
+          }
+
+        private void record(Long bytes)
+          {
+            if (bytes == null || bytes < 0)
+              {
+                _incomplete.set(true);
+                return;
+              }
+            long previous;
+            do
+              {
+                previous = _total.get();
+                if (bytes > Long.MAX_VALUE - previous)
+                  {
+                    _incomplete.set(true);
+                    return;
+                  }
+              } while (_total.compareAndSet(previous, previous + bytes) == false);
+          }
+
+        public Long getBytesBilled()
+          {
+            return _incomplete.get() == true ? null : Long.valueOf(_total.get());
+          }
+
+        /** Sum of successfully recorded top-level job statistics; a lower bound if incomplete. */
+        public long getKnownBytesBilled()
+          {
+            return _total.get();
+          }
+
+        public long getJobCount()
+          {
+            return _jobCount.get();
+          }
+      }
+
+    private static final class QueryAttempt
+      {
+        private final String _query;
+        private volatile JobId _jobId;
+
+        private QueryAttempt(String query)
+          {
+            _query = query;
+          }
+      }
+
+    /** One top-level query or script child. Null values mean BigQuery did not supply the metadata. */
+    public static final class DiagnosticInfo
+      {
+        public final JobId _jobId;
+        public final String _parentJobId;
+        public final String _state;
+        public final String _statementType;
+        public final String _query;
+        public final Long _startTimeMillis;
+        public final Long _endTimeMillis;
+        public final Long _bytesProcessed;
+        public final Long _bytesBilled;
+        public final Long _slotMillis;
+        public final Boolean _cacheHit;
+        public final List<String> _referencedTables;
+        public final List<String> _scriptStack;
+        public final String _jobError;
+        public final String _diagnosticError;
+
+        private DiagnosticInfo(JobId jobId, String parentJobId, Job job, String fallbackQuery, String diagnosticError)
+          {
+            _jobId = jobId;
+            _parentJobId = parentJobId;
+            JobStatus status = job == null ? null : job.getStatus();
+            _state = status == null || status.getState() == null ? null : status.getState().toString();
+            _jobError = status == null || status.getError() == null ? null : status.getError().toString();
+            JobStatistics stats = job == null ? null : job.getStatistics();
+            JobStatistics.QueryStatistics qs = stats instanceof JobStatistics.QueryStatistics ? (JobStatistics.QueryStatistics) stats : null;
+            _statementType = qs == null || qs.getStatementType() == null ? null : qs.getStatementType().toString();
+            _bytesProcessed = qs == null ? null : qs.getTotalBytesProcessed();
+            _bytesBilled = qs == null || status == null || status.getState() != JobStatus.State.DONE ? null : qs.getTotalBytesBilled();
+            _cacheHit = qs == null ? null : qs.getCacheHit();
+            _startTimeMillis = stats == null ? null : stats.getStartTime();
+            _endTimeMillis = stats == null ? null : stats.getEndTime();
+            _slotMillis = stats == null ? null : stats.getTotalSlotMs();
+            List<String> tables = new ArrayList<String>();
+            if (qs != null && qs.getReferencedTables() != null)
+              for (TableId table : qs.getReferencedTables())
+                tables.add((table.getProject() == null ? "" : table.getProject() + ".") + table.getDataset() + "." + table.getTable());
+            _referencedTables = qs == null || qs.getReferencedTables() == null ? null : Collections.unmodifiableList(tables);
+            List<String> stack = new ArrayList<String>();
+            String stackText = null;
+            if (stats != null && stats.getScriptStatistics() != null && stats.getScriptStatistics().getStackFrames() != null)
+              for (JobStatistics.ScriptStatistics.ScriptStackFrame frame : stats.getScriptStatistics().getStackFrames())
+                {
+                  stack.add((frame.getProcedureId() == null ? "<script>" : frame.getProcedureId()) + ":" + frame.getStartLine() + ":" + frame.getStartColumn());
+                  if (frame.getText() != null)
+                    stackText = frame.getText();
+                }
+            _scriptStack = Collections.unmodifiableList(stack);
+            Object config = job == null ? null : job.getConfiguration();
+            String query = config instanceof QueryJobConfiguration ? ((QueryJobConfiguration) config).getQuery() : null;
+            _query = query != null ? query : fallbackQuery != null ? fallbackQuery : stackText;
+            _diagnosticError = diagnosticError;
+          }
+      }
+
+    /**
+     * Retrieves tracked jobs and their script children via the BigQuery API, without running a
+     * diagnostic query. The tracker must be dedicated to this workflow and its workers should
+     * have finished; the client project must match the tracked jobs' project to list children.
+     * The tracker must have been constructed with diagnostics enabled before running the queries.
+     * Parent script bytes include child bytes; never sum both. Missing jobs,
+     * permissions, and incomplete child listings are reported in the returned records.
+     */
+    public static List<DiagnosticInfo> getDiagnosticInfo(BigQuery bq, BilledBytesTracker tracker)
+      {
+        if (bq == null || tracker == null)
+          throw new IllegalArgumentException("BigQuery and a billed-bytes tracker are required.");
+        if (tracker.isDiagnosticsEnabled() == false)
+          throw new IllegalArgumentException("Detailed diagnostics were not enabled on the tracker.");
+        List<DiagnosticInfo> result = new ArrayList<DiagnosticInfo>();
+        Set<String> visited = new HashSet<String>();
+        for (QueryAttempt attempt : tracker.snapshot())
+          collectDiagnosticInfo(bq, attempt._jobId, null, attempt._query, result, visited);
+        return result;
+      }
+
+    private static void collectDiagnosticInfo(BigQuery bq, JobId jobId, String parentJobId, String fallbackQuery,
+    List<DiagnosticInfo> result, Set<String> visited)
+      {
+        if (jobId == null)
+          {
+            result.add(new DiagnosticInfo(null, parentJobId, null, fallbackQuery, "No job ID was assigned."));
+            return;
+          }
+        String key = String.valueOf(jobId.getProject()) + "/" + jobId.getJob();
+        if (visited.add(key) == false)
+          return;
+        Job job = null;
+        String problem = null;
+        List<JobId> children = new ArrayList<JobId>();
+        try
+          {
+            job = bq.getJob(jobId);
+            if (job == null)
+              problem = "Job not found; it may not have been submitted or its location may be unavailable.";
+            else
+              {
+                if (job.getJobId() != null)
+                  jobId = job.getJobId();
+                JobStatistics stats = job.getStatistics();
+                if (stats == null)
+                  problem = "Job statistics are unavailable.";
+                else if (stats.getNumChildJobs() != null && stats.getNumChildJobs() > 0
+                         && jobId.getProject() != null && jobId.getProject().equals(bq.getOptions().getProjectId()) == false)
+                  problem = "Cannot list child jobs: the job project differs from the BigQuery client project.";
+                else if (stats.getNumChildJobs() != null && stats.getNumChildJobs() > 0)
+                  for (Job child : bq.listJobs(BigQuery.JobListOption.parentJobId(jobId.getJob()), BigQuery.JobListOption.pageSize(250)).iterateAll())
+                    {
+                      JobId childId = child.getJobId();
+                      if (childId != null)
+                        {
+                          JobId.Builder builder = childId.toBuilder();
+                          if (childId.getProject() == null)
+                            builder.setProject(jobId.getProject() == null ? bq.getOptions().getProjectId() : jobId.getProject());
+                          if (childId.getLocation() == null && jobId.getLocation() != null)
+                            builder.setLocation(jobId.getLocation());
+                          children.add(builder.build());
+                        }
+                    }
+                if (problem == null && stats != null && stats.getNumChildJobs() != null && stats.getNumChildJobs() > children.size())
+                  problem = "Expected " + stats.getNumChildJobs() + " child jobs but found " + children.size() + ".";
+                else if (stats instanceof JobStatistics.QueryStatistics && stats.getNumChildJobs() == null
+                         && ((JobStatistics.QueryStatistics) stats).getStatementType() != null
+                         && "SCRIPT".equals(((JobStatistics.QueryStatistics) stats).getStatementType().toString()))
+                  problem = "Script child-job count is unavailable.";
+              }
+          }
+        catch (Exception E)
+          {
+            problem = "Cannot retrieve job or all children: " + E.toString();
+          }
+        result.add(new DiagnosticInfo(jobId, parentJobId, job, fallbackQuery, problem));
+        for (JobId child : children)
+          collectDiagnosticInfo(bq, child, jobId.getJob(), null, result, visited);
+      }
+
+    /** Formats a diagnostic snapshot for logging. SQL and errors may contain sensitive values. */
+    public static String printDiagnosticInfo(List<DiagnosticInfo> diagnostics)
+      {
+        if (diagnostics == null)
+          throw new IllegalArgumentException("Diagnostic records are required.");
+        StringBuilder out = new StringBuilder("BigQuery diagnostic report\n");
+        out.append("Billed bytes for script parents include their children; do not sum both. Null means unavailable.\n");
+        long total = 0;
+        boolean incomplete = false;
+        int topLevelCount = 0;
+        for (DiagnosticInfo info : diagnostics)
+          if (info._parentJobId == null)
+            {
+              ++topLevelCount;
+              if (info._bytesBilled == null || info._bytesBilled < 0 || info._bytesBilled > Long.MAX_VALUE - total)
+                incomplete = true;
+              else
+                total += info._bytesBilled;
+            }
+        out.append("Top-level jobs: ").append(topLevelCount).append("  total bytes billed: ")
+           .append(incomplete == true ? "unavailable (incomplete or overflow)" : Long.toString(total)).append('\n');
+        for (DiagnosticInfo info : diagnostics)
+          {
+            out.append("\nJob: ").append(info._jobId == null ? "<unavailable>" : info._jobId.getJob())
+               .append("  project: ").append(info._jobId == null ? null : info._jobId.getProject())
+               .append("  location: ").append(info._jobId == null ? null : info._jobId.getLocation())
+               .append("  parent: ").append(info._parentJobId).append('\n');
+            out.append("  state: ").append(info._state).append("  statement: ").append(info._statementType)
+               .append("  cache hit: ").append(info._cacheHit).append('\n');
+            out.append("  start: ").append(info._startTimeMillis == null ? null : Instant.ofEpochMilli(info._startTimeMillis))
+               .append("  end: ").append(info._endTimeMillis == null ? null : Instant.ofEpochMilli(info._endTimeMillis))
+               .append("  duration ms: ").append(info._startTimeMillis == null || info._endTimeMillis == null ? null : info._endTimeMillis - info._startTimeMillis).append('\n');
+            out.append("  bytes processed: ").append(info._bytesProcessed).append("  bytes billed: ").append(info._bytesBilled)
+               .append("  slot ms: ").append(info._slotMillis).append('\n');
+            out.append("  referenced tables: ").append(info._referencedTables).append("  script stack: ").append(info._scriptStack).append('\n');
+            if (info._jobError != null)
+              out.append("  job error: ").append(info._jobError).append('\n');
+            if (info._diagnosticError != null)
+              out.append("  diagnostic incomplete: ").append(info._diagnosticError).append('\n');
+            out.append("  SQL:\n").append(info._query == null ? "<unavailable>" : info._query).append('\n');
+          }
+        return out.toString();
+      }
+
+    private static void collectBilledBytes(BigQuery bq, JobId jobId, BilledBytesTracker tracker)
+      {
+        Long bytes = null;
+        try
+          {
+            Job job = jobId == null ? null : bq.getJob(jobId);
+            if (job != null && job.getStatus() != null && job.getStatus().getState() == JobStatus.State.DONE)
+              {
+                JobStatistics stats = job.getStatistics();
+                if (stats instanceof JobStatistics.QueryStatistics)
+                  bytes = ((JobStatistics.QueryStatistics) stats).getTotalBytesBilled();
+              }
+            if (bytes == null)
+              LOG.warn("BigQuery billed-byte statistics are unavailable for job " + jobId);
+          }
+        catch (Exception E)
+          {
+            LOG.warn("Cannot retrieve BigQuery billed-byte statistics for job " + jobId, E);
+          }
+        // A script parent's statistics aggregate its child jobs; do not add the children again.
+        tracker.record(bytes);
+        if (bytes != null)
+         LOG.debug("    - query consumed " + NumberFormatUtil.printDataSize(bytes.longValue())+" of data.");
+        else
+         LOG.debug("    - query consumed no data, or that information couldn't be retrieved.");
+
+      }
 
     /**
      * Given the environment variable name passed in (default is {@link tilda.utils.FileUtil#_DEFAULT_ENV_VAR_NAME}),
@@ -76,6 +398,25 @@ public class BQHelper
     throws FileNotFoundException, IOException
       {
         return BigQueryOptions.newBuilder().setCredentials(AuthHelper.getCredentials(dataProjectName, "bq")).setProjectId(dataProjectName).build().getService();
+      }
+
+    /** Creates a native BigQuery client for the project configured on a Tilda JDBC connection. */
+    public static BigQuery getBigQuery(Connection con)
+    throws FileNotFoundException, IOException, java.sql.SQLException
+      {
+        return getBigQuery(getProjectId(con));
+      }
+
+    /** Returns the BigQuery project configured as the JDBC connection catalog. */
+    public static String getProjectId(Connection con)
+    throws java.sql.SQLException
+      {
+        if (con == null)
+          throw new IllegalArgumentException("A Tilda connection is required to resolve the BigQuery project.");
+        String projectId = con.getCatalog();
+        if (projectId == null || projectId.trim().isEmpty())
+          throw new IllegalArgumentException("Cannot determine the GCP project from the BigQuery JDBC connection (catalog is empty).");
+        return projectId;
       }
 
     /**
@@ -219,6 +560,14 @@ public class BQHelper
      */
     public static JobResults runQuery(BigQuery bq, String q, boolean returnJobAlways)
       {
+        return runQuery(bq, q, returnJobAlways, null);
+      }
+
+    /** Runs a query and optionally adds its job's billed bytes to the supplied tracker. */
+    public static JobResults runQuery(BigQuery bq, String q, boolean returnJobAlways, BilledBytesTracker tracker)
+      {
+        QueryAttempt attempt = tracker == null ? null : tracker.start(q);
+        JobId jobId = null;
         try
           {
             long ts = System.nanoTime();
@@ -231,7 +580,20 @@ public class BQHelper
             .build();
 
             // The query() method handles everything: job creation, waiting, and pagination
-            TableResult results = bq.query(queryConfig);
+            // Assign an ID when collecting so failed queries can also be looked up.
+            if (tracker != null)
+              {
+                jobId = JobId.newBuilder().setProject(bq.getOptions().getProjectId()).setRandomJob().build();
+                if (attempt != null)
+                  attempt._jobId = jobId;
+              }
+            TableResult results = tracker == null ? bq.query(queryConfig) : bq.query(queryConfig, jobId);
+            if (tracker != null && results != null && results.getJobId() != null)
+              {
+                jobId = results.getJobId();
+                if (attempt != null)
+                  attempt._jobId = jobId;
+              }
             if (results != null)
               {
                 LOG.debug("    - query completed with " + results.getTotalRows() + " total rows (auto-paginated) in " + DurationUtil.printDuration(System.nanoTime() - ts));
@@ -243,8 +605,23 @@ public class BQHelper
           }
         catch (Exception E)
           {
+            if (tracker != null && E instanceof JobException && ((JobException) E).getId() != null)
+              {
+                jobId = ((JobException) E).getId();
+                if (attempt != null)
+                  attempt._jobId = jobId;
+              }
+            if (E instanceof InterruptedException)
+              Thread.currentThread().interrupt();
             LOG.error("Cannot execute BigQuery query:\n", E);
             return returnJobAlways == false ? null : new JobResults(null, E.getMessage());
+          }
+        finally
+          {
+            if (tracker != null)
+              {
+                collectBilledBytes(bq, jobId, tracker);
+              }
           }
       }
 
@@ -465,7 +842,7 @@ public class BQHelper
         for (ColumnMeta col : cols)
           {
             if (col._TildaType == null)
-              throw new Exception("Column '" + col._SrcSchema+"."+col._SrcTable+"."+ col._Name + "' of type '" + col._Type + "' doesn't have a TildaType!");
+              throw new Exception("Column '" + col._SrcSchema + "." + col._SrcTable + "." + col._Name + "' of type '" + col._Type + "' doesn't have a TildaType!");
             Field F = Field.newBuilder(col._NameOriginal, StandardSQLTypeName.valueOf(col._TildaType.getBigQueryType()))
             .setMode(col.isArray() == true ? Field.Mode.REPEATED : col._Nullable == 1 ? Field.Mode.NULLABLE : Field.Mode.REQUIRED)
             .setDescription(col._Descr)
@@ -497,6 +874,71 @@ public class BQHelper
     public static Schema getBQTableSchema(BigQuery bq, String datasetName, String tableName)
       {
         return bq.getTable(datasetName, tableName).getDefinition().getSchema();
+      }
+
+    /**
+     * Updates a table description and any number of column descriptions with one table metadata PATCH.
+     * Existing table and field metadata are retained; only SCHEMA and DESCRIPTION are included in the update mask.
+     */
+    public static boolean updateTableComments(BigQuery bq, String datasetName, String tableName, boolean updateTableDescription, String tableDescription,
+    Map<String, String> columnDescriptions)
+      {
+        if (columnDescriptions == null)
+          throw new IllegalArgumentException("Column descriptions are required; use an empty map for a table-description-only update.");
+        Table table = bq.getTable(datasetName, tableName);
+        if (table == null)
+          throw new IllegalArgumentException("BigQuery table " + datasetName + "." + tableName + " was not found.");
+        if ((table.getDefinition() instanceof StandardTableDefinition) == false)
+          throw new IllegalArgumentException("BigQuery table " + datasetName + "." + tableName + " is not a standard table.");
+
+        StandardTableDefinition definition = (StandardTableDefinition) table.getDefinition();
+        Schema schema = definition.getSchema();
+        if (schema == null)
+          throw new IllegalArgumentException("BigQuery table " + datasetName + "." + tableName + " has no schema.");
+
+        List<Field> updatedFields = new ArrayList<Field>();
+        List<String> unmatchedColumns = new ArrayList<String>(columnDescriptions.keySet());
+        boolean schemaChanged = false;
+        for (Field field : schema.getFields())
+          {
+            if (columnDescriptions.containsKey(field.getName()) == false)
+              {
+                updatedFields.add(field);
+                continue;
+              }
+
+            unmatchedColumns.remove(field.getName());
+            String description = columnDescriptions.get(field.getName());
+            if (java.util.Objects.equals(field.getDescription(), description) == true)
+              updatedFields.add(field);
+            else
+              {
+                updatedFields.add(field.toBuilder().setDescription(description).build());
+                schemaChanged = true;
+              }
+          }
+        if (unmatchedColumns.isEmpty() == false)
+          throw new IllegalArgumentException("BigQuery table " + datasetName + "." + tableName + " has no column(s): " + String.join(", ", unmatchedColumns));
+
+        boolean descriptionChanged = updateTableDescription == true && java.util.Objects.equals(table.getDescription(), tableDescription) == false;
+        if (schemaChanged == false && descriptionChanged == false)
+          return true;
+
+        Table.Builder updatedTable = table.toBuilder();
+        List<BigQuery.TableField> updateMask = new ArrayList<BigQuery.TableField>();
+        if (schemaChanged == true)
+          {
+            updatedTable.setDefinition(definition.toBuilder().setSchema(Schema.of(updatedFields)).build());
+            updateMask.add(BigQuery.TableField.SCHEMA);
+          }
+        if (descriptionChanged == true)
+          {
+            updatedTable.setDescription(tableDescription);
+            updateMask.add(BigQuery.TableField.DESCRIPTION);
+          }
+
+        Table result = bq.update(updatedTable.build(), BigQuery.TableOption.fields(updateMask.toArray(new BigQuery.TableField[0])));
+        return result != null;
       }
 
     public static void copyComments(BigQuery bq, String srcDatasetName, String srcTableName, String destDatasetName, String destTableName)
@@ -564,6 +1006,70 @@ public class BQHelper
         if (JobHelper.completeJob(out.getJob(), errMessages) == null)
           throw new Exception("Some error occurred");
         LOG.debug("SUCCESS!");
+      }
+
+    /**
+     * Sets, changes or removes the clustering specification of an existing BigQuery table <B>using the BigQuery client API</B>
+     * (<code>tables.patch</code>), using the credentials of the supplied BigQuery client.
+     * <P>
+     * This is done through the API because BigQuery SQL has no DDL (<code>ALTER TABLE ... CLUSTER BY</code> and
+     * <code>ALTER TABLE ... SET OPTIONS(clustering_fields=...)</code> are both rejected) to change the clustering of an existing table.
+     * <P>
+     * After the update, the table is re-read and the resulting clustering verified against what was requested.
+     *
+     * @param bq an authenticated BigQuery instance
+     * @param datasetName the dataset (Tilda schema) name
+     * @param tableName the table name
+     * @param clusterColumns the ordered list of clustering columns. If null or empty, clustering is removed.
+     * @throws Exception if the table doesn't exist, isn't a regular table, or the clustering after the update doesn't match.
+     */
+    public static void setClustering(BigQuery bq, String datasetName, String tableName, List<String> clusterColumns)
+    throws Exception
+      {
+        List<String> wanted = clusterColumns == null ? new ArrayList<String>() : clusterColumns;
+        Table table = bq.getTable(datasetName, tableName);
+        if (table == null)
+          throw new Exception("Cannot set clustering: table " + datasetName + "." + tableName + " was not found in BigQuery.");
+        if ((table.getDefinition() instanceof StandardTableDefinition) == false)
+          throw new Exception("Cannot set clustering: " + datasetName + "." + tableName + " is not a regular BigQuery table.");
+
+        StandardTableDefinition def = table.getDefinition();
+        LOG.info("Setting clustering of BigQuery table " + datasetName + "." + tableName + " to " + (wanted.isEmpty() ? "[none]" : wanted.toString()) + " through the BigQuery API (tables.patch).");
+        if (wanted.isEmpty() == true)
+          clearClustering(bq, datasetName, tableName);
+        else
+          bq.update(table.toBuilder().setDefinition(def.toBuilder().setClustering(Clustering.newBuilder().setFields(wanted).build()).build()).build());
+
+        // Verifying.
+        Table updated = bq.getTable(datasetName, tableName);
+        if (updated == null || (updated.getDefinition() instanceof StandardTableDefinition) == false)
+          throw new Exception("Cannot verify clustering: table " + datasetName + "." + tableName + " was not found or is not a regular BigQuery table.");
+        StandardTableDefinition updatedDef = updated.getDefinition();
+        List<String> actual = updatedDef.getClustering() == null || updatedDef.getClustering().getFields() == null
+        ? new ArrayList<String>()
+        : updatedDef.getClustering().getFields();
+        boolean same = actual.size() == wanted.size();
+        for (int i = 0; same == true && i < wanted.size(); ++i)
+          same = actual.get(i).equalsIgnoreCase(wanted.get(i));
+        if (same == false)
+          throw new Exception("The clustering of " + datasetName + "." + tableName + " was requested as " + wanted + " through the BigQuery API but is reported as " + actual
+          + ". The table needs to be migrated manually.");
+      }
+
+    /** Sends an explicit null field because the Cloud BigQuery client omits nulls from its patch body. */
+    private static void clearClustering(BigQuery bq, String datasetName, String tableName)
+    throws IOException
+      {
+        String projectId = bq.getOptions().getProjectId();
+        HttpCredentialsAdapter credentials = new HttpCredentialsAdapter(bq.getOptions().getCredentials());
+        Bigquery api = new Bigquery.Builder(new NetHttpTransport(), new GsonFactory(), request -> {
+          credentials.initialize(request);
+          request.setConnectTimeout(80000);
+          request.setReadTimeout(80000);
+        }).setRootUrl(bq.getOptions().getResolvedApiaryHost("bigquery")).setApplicationName("Tilda").build();
+        com.google.api.services.bigquery.model.Table patch = new com.google.api.services.bigquery.model.Table()
+        .setClustering(Data.nullOf(com.google.api.services.bigquery.model.Clustering.class));
+        api.tables().patch(projectId, datasetName, tableName, patch).execute();
       }
 
     public static boolean createTable(BigQuery bq, String datasetName, String tableName, Schema schema)

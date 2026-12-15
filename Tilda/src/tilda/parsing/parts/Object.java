@@ -27,6 +27,7 @@ import org.apache.logging.log4j.Logger;
 
 import com.google.gson.annotations.SerializedName;
 
+import tilda.annotations.SchemaDoc;
 import tilda.enums.ColumnMode;
 import tilda.enums.ColumnType;
 import tilda.enums.FrameworkColumnType;
@@ -49,19 +50,32 @@ public class Object extends Base
     static final Logger                   LOG           = LogManager.getLogger(Object.class.getName());
 
     /*@formatter:off*/
+    @SchemaDoc(description = "Whether this object uses Optimistic Concurrency Control, adding the framework's created/lastUpdated/deleted columns.")
     @SerializedName("occ"      ) public boolean           _OCC        = true;
+    @SchemaDoc(description = "Whether foreign keys pointing to this object also carry along its row-level timezone column.")
     @SerializedName("tzFk"     ) public Boolean           _TZFK       = true;
+    @SchemaDoc(description = "Default timezone handling mode (see TZMode) applied to this object's DATETIME columns; falls back to the schema's convention if unset.")
     @SerializedName("tzMode"   ) public String            _TzModeStr  ;
+    @SchemaDoc(description = "Whether this object also generates ETL-specific created/lastUpdated columns.")
     @SerializedName("etl"      ) public boolean           _ETL        = false;
+    @SchemaDoc(description = "Object lifecycle, e.g. NORMAL or WORM (write-once-read-many); see ObjectLifecycle.")
     @SerializedName("lc"       ) public String            _LCStr      ; // life-cycle
+    @SchemaDoc(description = "Clones this object's columns from another source object.")
     @SerializedName("cloneFrom") public ClonerFrom        _CloneFrom  ;
+    @SchemaDoc(description = "Declares one or more clones of this object under different (derived) names.")
     @SerializedName("cloneAs"  ) public Cloner[]          _CloneAs    ;
+    @SchemaDoc(description = "The columns making up this object.", required = true)
     @SerializedName("columns"  ) public List<Column>      _Columns    = new ArrayList<Column    >();
 
+    @SchemaDoc(description = "The primary key definition for this object.")
     @SerializedName("primary"  ) public PrimaryKey        _PrimaryKey = null;
+    @SchemaDoc(description = "Foreign key definitions for this object.")
     @SerializedName("foreign"  ) public List<ForeignKey>  _ForeignKeys= new ArrayList<ForeignKey>();
+    @SchemaDoc(description = "Index definitions for this object.")
     @SerializedName("indices"  ) public List<Index>       _Indices    = new ArrayList<Index     >();
+    @SchemaDoc(description = "HTTP endpoint mappings generated for this object.")
     @SerializedName("http"     ) public HttpMapping[]     _Http       = { };
+    @SchemaDoc(description = "Bi-temporal history/versioning configuration for this object.")
     @SerializedName("history"  ) public History           _History    ;
     /*@formatter:on*/
 
@@ -204,7 +218,7 @@ public class Object extends Base
               }
             if (_PrimaryKey != null && _PrimaryKey._Autogen == true)
               {
-                if (CreateAutogenPK(PS) == false)
+                if (createAutogenPK(PS, false) == false)
                   return false;
               }
           }
@@ -355,13 +369,20 @@ public class Object extends Base
           _PrimaryKey.validate(PS, this);
 
         Set<String> FKNames = new HashSet<String>();
+        Set<String> FKSignatures = new HashSet<String>();
         for (ForeignKey FK : _ForeignKeys)
           {
             if (FK == null)
               continue;
             if (FK.validate(PS, this) == true)
-              if (FKNames.add(FK._Name.toUpperCase()) == false)
-                PS.AddError("Object '" + getFullName() + "' is defining a duplicate foreignKey named '" + FK._Name + "'.");
+              {
+                if (FKNames.add(FK._Name.toUpperCase()) == false)
+                  PS.AddError("Object '" + getFullName() + "' is defining a duplicate foreignKey named '" + FK._Name + "'.");
+                // Two foreign keys with the same source columns and destination are logically identical, whatever their names, and
+                // would be reconciled (and created in the database) as duplicates.
+                else if (FKSignatures.add(FK.getSignature().toUpperCase()) == false)
+                  PS.AddError("Object '" + getFullName() + "' is defining a duplicate foreignKey '" + FK._Name + "' on signature '" + FK.getSignature() + "': another foreign key already has the same source columns and destination object.");
+              }
           }
 
         if (_PrimaryKey == null && _HasUniqueIndex == false && _FST != FrameworkSourcedType.VIEW)
@@ -448,7 +469,7 @@ public class Object extends Base
               I._Columns = _PrimaryKey._Columns;
             else
               {
-                obj.CreateAutogenPK(PS);
+                obj.createAutogenPK(PS, false);
                 I._Columns = new String[] { _ParentSchema.getConventionPrimaryKeyName()
                 };
               }
@@ -519,21 +540,24 @@ public class Object extends Base
         return false;
       }
 
-
-    private boolean CreateAutogenPK(ParserSession PS)
+    public boolean createAutogenPK(ParserSession PS, boolean preCreate)
       {
         for (Column C : _Columns)
-          {
-            if (C == null)
-              continue;
-
-            String N = C.getLogicalName();
-            if (N != null && N.equalsIgnoreCase(_ParentSchema.getConventionPrimaryKeyName()) == true)
-              return PS.AddError("Object '" + getFullName() + "' has defined an autogen primary key but is also defining column '" + _ParentSchema.getConventionPrimaryKeyName() + "', which is a reserved name.");
-          }
+          if (C != null)
+            {
+              String N = C.getLogicalName();
+              if (N != null && N.equalsIgnoreCase(_ParentSchema.getConventionPrimaryKeyName()) == true)
+                {
+                  if (preCreate == false && C._preCreatedPK == true)
+                    return true;
+                  return PS.AddError("Object '" + getFullName() + "' has defined an autogen primary key but is also defining column '" + _ParentSchema.getConventionPrimaryKeyName() + "', which is a reserved name.");
+                }
+            }
 
         Column C = new Column(_ParentSchema.getConventionPrimaryKeyName(), null, 0, false, false, null, true, null, PS.getColumn("tilda.data", "TILDA", "Key", "refnum")._Description, null, null, null, null);
         C._SameAs = "tilda.data.TILDA.Key.refnum";
+        if (preCreate == true)
+          C._preCreatedPK = true;
         _Columns.add(0, C);
 
         return true;

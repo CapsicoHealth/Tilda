@@ -20,6 +20,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.sql.Array;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.ZonedDateTime;
@@ -40,6 +41,7 @@ import tilda.enums.AggregateType;
 import tilda.enums.ColumnMode;
 import tilda.enums.ColumnType;
 import tilda.enums.DBStringType;
+import tilda.enums.TildaType;
 import tilda.generation.Generator;
 import tilda.generation.interfaces.CodeGenSql;
 import tilda.generation.postgres9.PostgresType;
@@ -68,6 +70,40 @@ public class MSSQL implements DBType
     public String getName()
       {
         return "MSSQL";
+      }
+
+    @Override
+    public boolean tryAcquireAdvisoryLock(Connection con, String lockId)
+    throws Exception
+      {
+        DBType.validateAdvisoryLock(con, lockId);
+        // The JDBC driver uses IMPLICIT_TRANSACTIONS; EXEC alone need not start a transaction.
+        // A SELECT from a catalog view starts one without creating nested explicit transactions.
+        String sql = "DECLARE @result int, @unused int; IF @@TRANCOUNT = 0 SELECT TOP (1) @unused = object_id FROM sys.objects; "
+                   + "EXEC @result = sys.sp_getapplock @Resource = ?, @LockMode = 'Exclusive', "
+                   + "@LockOwner = 'Transaction', @LockTimeout = 0, @DbPrincipal = 'public'; SELECT @result;";
+        try (PreparedStatement ps = con.prepareStatement(sql))
+          {
+            ps.setNString(1, lockId);
+            boolean hasResult = ps.execute();
+            while (hasResult == false && ps.getUpdateCount() != -1)
+              hasResult = ps.getMoreResults();
+            if (hasResult == false)
+              throw new SQLException("SQL Server did not return an application lock result");
+            try (ResultSet rs = ps.getResultSet())
+              {
+                if (rs == null || rs.next() == false)
+                  throw new SQLException("SQL Server did not return an application lock result");
+                int result = rs.getInt(1);
+                if (rs.wasNull() == true)
+                  throw new SQLException("SQL Server returned a null application lock result");
+                if (result == 0 || result == 1)
+                  return true;
+                if (result == -1)
+                  return false;
+                throw new SQLException("SQL Server application lock failed with return code " + result);
+              }
+          }
       }
 
     protected static final String[] _NODATA_SQL_STATES = { "23505"
@@ -134,6 +170,24 @@ public class MSSQL implements DBType
 
     @Override
     public boolean needsSavepoint()
+      {
+        return false;
+      }
+
+    @Override
+    public boolean isColumnArrayCompatible(Column Col, ColumnMeta CMeta)
+      {
+        return supportsArrays() == false || CMeta.isArray() == Col.isCollection();
+      }
+
+    @Override
+    public boolean isVectorTypeCompatible(Column Col, ColumnMeta CMeta)
+      {
+        return true;
+      }
+
+    @Override
+    public boolean supportsDDLDependencyManagement()
       {
         return false;
       }
@@ -297,7 +351,7 @@ public class MSSQL implements DBType
       {
         if (Col._Nullable == false && DefaultValue == null)
           throw new Exception("Cannot add new 'not null' column '" + Col.getFullName() + "' to a table without a default value. Add a default value in the model, or manually migrate your database.");
-        String Q = "ALTER TABLE " + Col._ParentObject.getShortName() + " ADD \"" + Col.getName() + "\" " + getColumnType(Col.getType(), Col._Size, Col._Mode, Col.isCollection());
+        String Q = "ALTER TABLE " + Col._ParentObject.getShortName() + " ADD " + getShortColumnVar(Col) + " " + getColumnType(Col.getType(), Col._Size, Col._Mode, Col.isCollection());
         if (Col._Nullable == false)
           {
             Q += " not null DEFAULT " + ValueHelper.printValueSQL(getSQlCodeGen(), Col.getName(), Col.getType(), Col.isCollection(), DefaultValue);
@@ -752,7 +806,7 @@ public class MSSQL implements DBType
 
 
     @Override
-    public boolean moveTableView(Connection con, Base base, String oldSchemaName)
+    public boolean moveTableView(Connection Con, TildaType type, String srcSchemaName, String srcTableVieName, String dstSchemaName, String dstTableViewName)
     throws Exception
       {
         throw new UnsupportedOperationException();
