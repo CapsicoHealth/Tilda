@@ -48,7 +48,7 @@ flowchart TB
 - **Catch model drift earlier.** Generated Java interfaces bring database structure into compile-time checks instead of leaving every mismatch for runtime.
 - **Make analytics part of the model.** Describe derived views, aggregations, pivots, time-oriented structures, formulas, and reusable datamarts alongside operational tables.
 - **Be transparent, not magical.** Generated artifacts are inspectable, and the database remains an explicit part of your architecture.
-- **Grow across database workloads.** The evolving v2.7 branch targets PostgreSQL, SQL Server, and BigQuery, with capabilities varying by backend and feature.
+- **Grow across database workloads.** The recently released v2.7 targets PostgreSQL, SQL Server, and BigQuery, with capabilities varying by backend and feature, in adition to full migration capabilities and advanced Vector and Fulltext indices.
 
 **One framework, many kinds of systems:** OLTP applications, data warehouses and marts, research repositories, reporting platforms, and hybrid operational/analytical products.
 
