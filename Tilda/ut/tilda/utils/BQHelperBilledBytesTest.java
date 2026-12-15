@@ -90,7 +90,7 @@ public class BQHelperBilledBytesTest
         BQHelper.runQuery(bq, "13", true, tracker);
         assertNotNull(BQHelper.runQuery(bq, "fail", true, tracker)._e);
         assertEquals(Long.valueOf(20), tracker.getBytesBilled());
-        assertEquals(Long.valueOf(20), tracker.getBytesBilled());
+        assertEquals(20L, tracker.getKnownBytesBilled());
         assertEquals(3L, tracker.getJobCount());
       }
 
@@ -102,6 +102,7 @@ public class BQHelperBilledBytesTest
         BQHelper.runQuery(bq, "missing", true, tracker);
         BQHelper.runQuery(bq, "4", true, tracker);
         assertNull(tracker.getBytesBilled());
+        assertEquals(4L, tracker.getKnownBytesBilled());
         assertEquals(2L, tracker.getJobCount());
       }
 
@@ -113,6 +114,7 @@ public class BQHelperBilledBytesTest
         BQHelper.runQuery(bq, Long.toString(Long.MAX_VALUE), true, tracker);
         BQHelper.runQuery(bq, "1", true, tracker);
         assertNull(tracker.getBytesBilled());
+        assertEquals(Long.MAX_VALUE, tracker.getKnownBytesBilled());
         assertEquals(2L, tracker.getJobCount());
       }
 
@@ -130,6 +132,7 @@ public class BQHelperBilledBytesTest
             for (Future<?> future : work)
               future.get();
             assertEquals(Long.valueOf(90), tracker.getBytesBilled());
+            assertEquals(90L, tracker.getKnownBytesBilled());
             assertEquals(30L, tracker.getJobCount());
           }
         finally

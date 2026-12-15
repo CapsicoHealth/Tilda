@@ -63,7 +63,7 @@ CREATE OR REPLACE FUNCTION TILDA.safe_GREATEST(v1 TIMESTAMP, v2 TIMESTAMP) RETUR
 CREATE OR REPLACE VIEW TILDA.BQJobDetailsView as
 SELECT start_time, end_time, project_id, job_id, user_email
      , coalesce(total_bytes_billed, 0) AS total_bytes_billed
-     , (CASE WHEN statement_type='CREATE_MODEL' THEN 0.0     else 500.0 END)*coalesce(total_bytes_billed, 0)/(1024*1024*1024*1024) AS cost_cents -- $5/TB EXCEPT FOR modeling which costs $250/TB
+     , (CASE WHEN statement_type='CREATE_MODEL' THEN 0.0     else 650.0 END)*coalesce(total_bytes_billed, 0)/(1024*1024*1024*1024) AS cost_cents -- $6.5/TB EXCEPT FOR modeling which costs $250/TB
      , (CASE WHEN statement_type='CREATE_MODEL' THEN 25000.0 else 0     end)*coalesce(total_bytes_billed, 0)/(1024*1024*1024*1024) AS cost_cents_modeling -- $250/TB
      , job_type
      , statement_type
