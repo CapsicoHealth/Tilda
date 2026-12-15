@@ -1,13 +1,13 @@
-arguments=--init-script C\:\\Users\\LaurentHasson\\AppData\\Roaming\\Code\\User\\globalStorage\\redhat.java\\1.58.0\\config_win\\org.eclipse.osgi\\57\\0\\.cp\\gradle\\init\\init.gradle --init-script C\:\\Users\\LaurentHasson\\AppData\\Roaming\\Code\\User\\globalStorage\\redhat.java\\1.58.0\\config_win\\org.eclipse.osgi\\57\\0\\.cp\\gradle\\protobuf\\init.gradle --init-script C\:\\Users\\LaurentHasson\\AppData\\Roaming\\Code\\User\\globalStorage\\redhat.java\\1.58.0\\config_win\\org.eclipse.osgi\\57\\0\\.cp\\gradle\\kotlin\\init.gradle --init-script C\:\\Users\\LaurentHasson\\AppData\\Roaming\\Code\\User\\globalStorage\\redhat.java\\1.58.0\\config_win\\org.eclipse.osgi\\57\\0\\.cp\\gradle\\groovy\\init.gradle --init-script C\:\\Users\\LaurentHasson\\AppData\\Roaming\\Code\\User\\globalStorage\\redhat.java\\1.58.0\\config_win\\org.eclipse.osgi\\57\\0\\.cp\\gradle\\scala\\init.gradle
+arguments=
 auto.sync=true
 build.scans.enabled=false
-connection.gradle.distribution=GRADLE_DISTRIBUTION(WRAPPER)
+connection.gradle.distribution=GRADLE_DISTRIBUTION(VERSION(9.10.0-milestone-2))
 connection.project.dir=
 eclipse.preferences.version=1
 gradle.user.home=
-java.home=c\:/Users/LaurentHasson/.vscode/extensions/redhat.java-1.58.0-win32-x64/jre/25.0.4.1-win32-x86_64
+java.home=
 jvm.arguments=
 offline.mode=false
-override.workspace.settings=true
+override.workspace.settings=false
 show.console.view=true
 show.executions.view=true
