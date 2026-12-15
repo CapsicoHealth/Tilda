@@ -76,6 +76,13 @@ public class BigQuery extends CommonStoreImpl
       }
 
     @Override
+    public boolean tryAcquireAdvisoryLock(Connection con, String lockId)
+    throws Exception
+      {
+        throw new UnsupportedOperationException();
+      }
+
+    @Override
     public String getAlterColumnNullError(Column col)
       {
         if (col._Nullable == false)

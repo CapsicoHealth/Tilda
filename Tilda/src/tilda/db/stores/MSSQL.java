@@ -20,6 +20,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.sql.Array;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.ZonedDateTime;
@@ -69,6 +70,40 @@ public class MSSQL implements DBType
     public String getName()
       {
         return "MSSQL";
+      }
+
+    @Override
+    public boolean tryAcquireAdvisoryLock(Connection con, String lockId)
+    throws Exception
+      {
+        DBType.validateAdvisoryLock(con, lockId);
+        // The JDBC driver uses IMPLICIT_TRANSACTIONS; EXEC alone need not start a transaction.
+        // A SELECT from a catalog view starts one without creating nested explicit transactions.
+        String sql = "DECLARE @result int, @unused int; IF @@TRANCOUNT = 0 SELECT TOP (1) @unused = object_id FROM sys.objects; "
+                   + "EXEC @result = sys.sp_getapplock @Resource = ?, @LockMode = 'Exclusive', "
+                   + "@LockOwner = 'Transaction', @LockTimeout = 0, @DbPrincipal = 'public'; SELECT @result;";
+        try (PreparedStatement ps = con.prepareStatement(sql))
+          {
+            ps.setNString(1, lockId);
+            boolean hasResult = ps.execute();
+            while (hasResult == false && ps.getUpdateCount() != -1)
+              hasResult = ps.getMoreResults();
+            if (hasResult == false)
+              throw new SQLException("SQL Server did not return an application lock result");
+            try (ResultSet rs = ps.getResultSet())
+              {
+                if (rs == null || rs.next() == false)
+                  throw new SQLException("SQL Server did not return an application lock result");
+                int result = rs.getInt(1);
+                if (rs.wasNull() == true)
+                  throw new SQLException("SQL Server returned a null application lock result");
+                if (result == 0 || result == 1)
+                  return true;
+                if (result == -1)
+                  return false;
+                throw new SQLException("SQL Server application lock failed with return code " + result);
+              }
+          }
       }
 
     protected static final String[] _NODATA_SQL_STATES = { "23505"

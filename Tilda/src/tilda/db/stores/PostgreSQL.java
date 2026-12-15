@@ -16,6 +16,8 @@
 
 package tilda.db.stores;
 
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -135,6 +137,27 @@ public class PostgreSQL extends CommonStoreImpl
     public String[] getConnectionLockMsgs()
       {
         return _LOCK_CONN_ERROR_SUBSTR;
+      }
+
+    @Override
+    public boolean tryAcquireAdvisoryLock(Connection con, String lockId)
+    throws Exception
+      {
+        DBType.validateAdvisoryLock(con, lockId);
+
+        try (PreparedStatement ps = con.prepareStatement("select pg_try_advisory_xact_lock(hashtextextended(?, 0))"))
+          {
+            ps.setString(1, lockId);
+            try (ResultSet rs = ps.executeQuery())
+              {
+                if (rs.next() == false)
+                  throw new SQLException("PostgreSQL did not return an advisory lock result");
+                boolean acquired = rs.getBoolean(1);
+                if (rs.wasNull() == true)
+                  throw new SQLException("PostgreSQL returned a null advisory lock result");
+                return acquired;
+              }
+          }
       }
 
     /**

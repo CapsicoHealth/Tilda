@@ -190,6 +190,16 @@ public interface DBType
     public String[] getConnectionNoDataStates();
     public String[] getConnectionLockMsgs();
     public String[] getConnectionCancelStates();
+    /** See {@link Connection#tryAcquireAdvisoryLock(String)} for the lock contract. */
+    public boolean tryAcquireAdvisoryLock(Connection con, String lockId) throws Exception;
+
+    public static void validateAdvisoryLock(Connection con, String lockId) throws Exception
+      {
+        if (lockId == null || lockId.isEmpty() == true || lockId.length() > 255)
+          throw new IllegalArgumentException("Advisory lock ID must contain 1 to 255 UTF-16 characters");
+        if (con.getAutoCommit() == true)
+          throw new IllegalStateException("A transaction-scoped advisory lock requires auto-commit to be disabled");
+      }
     /**
      * @return The string denoting the current timestamp with timezone statement, e.g., "statement_timestamp()" for Postgres, or "CURRENT_TIMESTAMP" for bigquery.
      */

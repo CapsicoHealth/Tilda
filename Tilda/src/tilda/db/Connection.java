@@ -154,6 +154,25 @@ public final class Connection
       }
 
     /**
+     * Attempts to acquire a nonblocking, exclusive transaction-scoped advisory lock for a logical
+     * ID of 1 to 255 UTF-16 code units. Returns true if acquired, false if another transaction
+     * holds the lock; errors are thrown. Cooperating callers must use the same case-sensitive ID,
+     * database, and backend lock convention. Use a feature-specific namespace in the ID.
+     * <p>
+     * This is not a table lock and does not prevent ordinary SQL reads or writes. PostgreSQL hashes
+     * the ID to 64 bits, so collisions can cause unrelated callers to contend. SQL Server uses a
+     * transaction-owned application lock under the public database principal. A successful lock is
+     * normally held until commit or rollback; rollback to an earlier savepoint or connection loss
+     * can release it sooner. Repeated calls in the same transaction succeed. Auto-commit must be
+     * disabled. Unsupported database implementations throw UnsupportedOperationException.
+     */
+    public boolean tryAcquireAdvisoryLock(String lockId)
+    throws Exception
+      {
+        return _DB.tryAcquireAdvisoryLock(this, lockId);
+      }
+
+    /**
      * Wrapper to {@link java.sql.Connection#commit()} with extra logging and performance tracking
      * 
      * @throws SQLException
