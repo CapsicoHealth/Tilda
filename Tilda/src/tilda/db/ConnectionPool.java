@@ -685,7 +685,12 @@ public class ConnectionPool
 
     public static boolean isMultiTenant()
       {
-        return getAllTenantDataSourceIds().size() > 0;
+        // Keep deferred connections in the enumeration for migrations and explicit access,
+        // but do not let them enable tenant authorization during normal runtime.
+        for (String Id : getAllTenantDataSourceIds().keySet())
+          if (isConnectionStartupDeferred(Id) == false)
+            return true;
+        return false;
       }
 
     public static DatabaseMeta getDBMeta(String string)

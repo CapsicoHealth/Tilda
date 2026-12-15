@@ -16,6 +16,7 @@
 
 package tilda.utils.pairs;
 
+import java.util.List;
 
 /**
  * @author ldh
@@ -31,5 +32,14 @@ public class StringStringPair
 
     public final String _N;
     public final String _V;
+    public static String print(List<StringStringPair> _Errors, String separator)
+      {
+        StringBuilder str = new StringBuilder();
+        for (StringStringPair P : _Errors)
+          {
+            str.append(P._N).append("=").append(P._V).append(separator);
+          }
+        return str.toString();
+      }
 
   }
